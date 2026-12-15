@@ -34,5 +34,6 @@
 /Assets/StreamingAssets/CogsData/
 /Assets/Editor/Plugins/*.dll
 /Assets/Editor/Plugins/classdata.tpk
+/BuildQuest
 *.apk
 *.aab
