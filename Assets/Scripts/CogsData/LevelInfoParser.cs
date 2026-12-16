@@ -67,6 +67,16 @@ namespace CogVR.CogsData
                     HintText = ReadQuotedString(content, ref index)
                 };
 
+                // Remastered levelInfo.txt entries can include an extra quoted hint string (mobile/touch variant)
+                while (index < length)
+                {
+                    SkipWhitespaceAndComments(content, ref index);
+                    if (index < length && content[index] == '"')
+                        ReadQuotedString(content, ref index);
+                    else
+                        break;
+                }
+
                 levels.Add(entry);
             }
 
