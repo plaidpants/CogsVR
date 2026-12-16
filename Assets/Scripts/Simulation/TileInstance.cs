@@ -108,7 +108,9 @@ namespace CogVR.Simulation
         private readonly List<(Transform tf, Vector3 baseScale)> _balloonParts = new List<(Transform, Vector3)>();
         private float _balloonInflation;
         private float _hammerStrikeTimer;
-        private float _hammerStrikeDuration = 0.22f;
+        private float _hammerCamPushDuration = 0.15f;
+        private float _hammerSnapDuration = 0.045f;
+        private float _hammerStrikeDuration = 0.195f;
         private bool _hammerImpactFired;
         private System.Action _onHammerImpact;
         private Vector3 _targetLocalPos;
@@ -386,8 +388,11 @@ namespace CogVR.Simulation
 
         public void TriggerHammerStrike(System.Action onImpact = null, float gearAngularSpeed = 1.635f)
         {
-            // Scale cam-push duration to the gear's actual angular speed so the lever tracks the 3D peg face-to-face
-            _hammerStrikeDuration = Mathf.Clamp((19f * Mathf.Deg2Rad) / Mathf.Max(0.4f, Mathf.Abs(gearAngularSpeed)), 0.10f, 0.28f);
+            // Match cam-push duration to the exact 14° angular lead before PowerAngle so fast and slow gears
+            // release at 0° and strike the bell with identical post-release timing (0 ms speed skew).
+            _hammerCamPushDuration = Mathf.Clamp((14f * Mathf.Deg2Rad) / Mathf.Max(0.25f, Mathf.Abs(gearAngularSpeed)), 0.05f, 0.45f);
+            _hammerSnapDuration = 0.045f;
+            _hammerStrikeDuration = _hammerCamPushDuration + _hammerSnapDuration;
             _hammerStrikeTimer = _hammerStrikeDuration;
             _hammerImpactFired = false;
             _onHammerImpact = onImpact;
@@ -430,18 +435,25 @@ namespace CogVR.Simulation
             if (_hammerStrikeTimer > 0f)
             {
                 _hammerStrikeTimer = Mathf.Max(0f, _hammerStrikeTimer - Time.deltaTime);
-                float t = 1f - (_hammerStrikeTimer / Mathf.Max(0.05f, _hammerStrikeDuration));
-                if (t >= 0.92f && !_hammerImpactFired)
+                float elapsed = _hammerStrikeDuration - _hammerStrikeTimer;
+                if (elapsed >= _hammerCamPushDuration + _hammerSnapDuration * 0.85f && !_hammerImpactFired)
                 {
                     _hammerImpactFired = true;
                     _onHammerImpact?.Invoke();
                     _onHammerImpact = null;
                 }
-                // Cam-push while the 3D peg rides up the lever tail (0..0.74), then fast spring release (0.74..1.0) onto the bell
-                const float releaseT = 0.74f;
-                float profile = t < releaseT
-                    ? Mathf.SmoothStep(0f, 1f, t / releaseT)
-                    : 1f - ((t - releaseT) / (1f - releaseT)) * ((t - releaseT) / (1f - releaseT));
+                // Cam-push while the 3D peg rides up the lever tail (0..camPushDuration), then fast spring snap onto the bell
+                float profile;
+                if (elapsed < _hammerCamPushDuration)
+                {
+                    float u = elapsed / Mathf.Max(0.01f, _hammerCamPushDuration);
+                    profile = Mathf.SmoothStep(0f, 1f, u);
+                }
+                else
+                {
+                    float u = Mathf.Clamp01((elapsed - _hammerCamPushDuration) / Mathf.Max(0.01f, _hammerSnapDuration));
+                    profile = 1f - u * u;
+                }
                 float swingDeg = Mathf.Max(0f, profile) * 25f;
                 foreach (var (tf, baseRot, swingSign) in _hammerParts)
                 {

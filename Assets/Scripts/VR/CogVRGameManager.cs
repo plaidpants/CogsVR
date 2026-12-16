@@ -22,11 +22,16 @@ namespace CogVR.VR
         [SerializeField] private SteampunkClockHud clockHud;
 
         private int _currentLevelIndex;
+        private int _loadGeneration;
+        private int _lastShownMoves = -1;
+        private int _lastShownSec = -1;
         private AudioSource _uiAudioSource;
         private TMP_Text _solveBtnLabel;
         private UnityEngine.UI.Image _solveBtnImage;
         private GameObject _playTuneBtnGo;
         private TMP_Text _playTuneBtnLabel;
+        private TMP_Text _resetBtnLabel;
+        private bool _waitingForCogsData;
 
         private static readonly Color DefaultButtonColor = new Color(0.55f, 0.38f, 0.18f, 1f);
         private static readonly Color StopButtonColor = new Color(0.72f, 0.24f, 0.18f, 1f);
@@ -57,13 +62,36 @@ namespace CogVR.VR
             EnsureHudButtons();
 
             if (assetLibrary != null)
+                StartCoroutine(BootstrapAssetsAndStart());
+        }
+
+        private System.Collections.IEnumerator BootstrapAssetsAndStart()
+        {
+            _waitingForCogsData = false;
+            if (titleText != null) titleText.text = "Cogs VR";
+            if (statusText != null) statusText.text = "Checking Cogs game files...";
+
+            bool ready = false;
+            string errMsg = null;
+            yield return assetLibrary.EnsureAssetsReady(
+                status => { if (statusText != null) statusText.text = status; },
+                (ok, msg) => { ready = ok; errMsg = msg; });
+
+            if (!ready)
             {
-                StartCoroutine(assetLibrary.LoadLevelCatalog(() =>
-                {
-                    if (assetLibrary.Levels.Count > 0)
-                        LoadLevel(0);
-                }));
+                _waitingForCogsData = true;
+                if (titleText != null) titleText.text = "Cogs VR Setup";
+                if (statusText != null) statusText.text = errMsg;
+                if (_resetBtnLabel != null) _resetBtnLabel.text = "Retry";
+                yield break;
             }
+
+            if (_resetBtnLabel != null) _resetBtnLabel.text = "Reset";
+            yield return assetLibrary.LoadLevelCatalog(() =>
+            {
+                if (assetLibrary.Levels.Count > 0)
+                    LoadLevel(0);
+            });
         }
 
         private void EnsureHudButtons()
@@ -89,6 +117,7 @@ namespace CogVR.VR
                 resetRt.anchoredPosition = new Vector2(-48f, -112f);
                 resetRt.sizeDelta = new Vector2(86f, 36f);
             }
+            _resetBtnLabel = resetTf.GetComponentInChildren<TMP_Text>();
             if (nextTf is RectTransform nextRt)
             {
                 nextRt.anchoredPosition = new Vector2(144f, -112f);
@@ -162,6 +191,9 @@ namespace CogVR.VR
                 return;
 
             _currentLevelIndex = Mathf.Clamp(index, 0, assetLibrary.Levels.Count - 1);
+            int gen = ++_loadGeneration;
+            _lastShownMoves = -1;
+            _lastShownSec = -1;
             var entry = assetLibrary.Levels[_currentLevelIndex];
 
             if (titleText != null) titleText.text = $"{entry.Id}. {entry.Title}";
@@ -171,6 +203,8 @@ namespace CogVR.VR
 
             StartCoroutine(assetLibrary.LoadPuzzle(entry.PuzzlePath, puzzle =>
             {
+                if (gen != _loadGeneration)
+                    return;
                 if (puzzle != null && puzzleBoard != null)
                 {
                     puzzleBoard.BuildPuzzle(puzzle);
@@ -191,7 +225,16 @@ namespace CogVR.VR
             clockHud.SetLevelTargets(entry, bestMoves, bestTime);
         }
 
-        public void RestartLevel() { PlayButtonSfx(); LoadLevel(_currentLevelIndex); }
+        public void RestartLevel()
+        {
+            PlayButtonSfx();
+            if (_waitingForCogsData && assetLibrary != null)
+            {
+                StartCoroutine(BootstrapAssetsAndStart());
+                return;
+            }
+            LoadLevel(_currentLevelIndex);
+        }
         public void NextLevel() { PlayButtonSfx(); LoadLevel(_currentLevelIndex + 1); }
         public void PreviousLevel() { PlayButtonSfx(); LoadLevel(_currentLevelIndex - 1); }
 
@@ -243,6 +286,8 @@ namespace CogVR.VR
             if (movesText != null)
             {
                 int sec = puzzleBoard != null ? Mathf.FloorToInt(puzzleBoard.ElapsedTime) : 0;
+                _lastShownMoves = moves;
+                _lastShownSec = sec;
                 movesText.text = $"Moves: {moves}   |   Time: {sec / 60:00}:{sec % 60:00}";
             }
         }
@@ -251,13 +296,16 @@ namespace CogVR.VR
         {
             if (puzzleBoard != null && !puzzleBoard.IsSolved)
             {
-                if (movesText != null)
+                int sec = Mathf.FloorToInt(puzzleBoard.ElapsedTime);
+                int moves = puzzleBoard.MoveCount;
+                if (movesText != null && (sec != _lastShownSec || moves != _lastShownMoves))
                 {
-                    int sec = Mathf.FloorToInt(puzzleBoard.ElapsedTime);
-                    movesText.text = $"Moves: {puzzleBoard.MoveCount}   |   Time: {sec / 60:00}:{sec % 60:00}";
+                    _lastShownSec = sec;
+                    _lastShownMoves = moves;
+                    movesText.text = $"Moves: {moves}   |   Time: {sec / 60:00}:{sec % 60:00}";
                 }
                 if (clockHud != null)
-                    clockHud.UpdateClock(puzzleBoard.ElapsedTime, puzzleBoard.MoveCount);
+                    clockHud.UpdateClock(puzzleBoard.ElapsedTime, moves);
             }
         }
 

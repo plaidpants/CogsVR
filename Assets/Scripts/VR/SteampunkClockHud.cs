@@ -18,13 +18,40 @@ namespace CogVR.VR
         private readonly Transform[] _timeDigits = new Transform[4];
         private readonly Transform[] _moveDigits = new Transform[3];
 
+        private bool _standBuilt;
+
         private void Start()
         {
-            BuildSteampunkStand();
+            if (CogsAssetLibrary.Instance != null)
+            {
+                if (CogsAssetLibrary.Instance.HasImportedAssets)
+                    BuildSteampunkStand();
+                else
+                    CogsAssetLibrary.Instance.OnAssetsLoaded += HandleAssetsLoaded;
+            }
+            else
+            {
+                BuildSteampunkStand();
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (CogsAssetLibrary.Instance != null)
+                CogsAssetLibrary.Instance.OnAssetsLoaded -= HandleAssetsLoaded;
+        }
+
+        private void HandleAssetsLoaded()
+        {
+            if (!_standBuilt)
+                BuildSteampunkStand();
         }
 
         private void BuildSteampunkStand()
         {
+            if (_standBuilt) return;
+            _standBuilt = true;
+            var lib = CogsAssetLibrary.Instance;
             Shader lit = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
             var brassMat = new Material(lit) { color = new Color(0.88f, 0.68f, 0.22f) };
             if (brassMat.HasProperty("_Metallic")) brassMat.SetFloat("_Metallic", 0.85f);
@@ -35,7 +62,8 @@ namespace CogVR.VR
             standRoot.transform.localPosition = new Vector3(-245f, 0f, -15f);
 
             // 1. Vertical Brass Post (mesh_174) + Meshing Gears
-            var postMesh = Resources.Load<Mesh>("CogsImported/Models/mesh_174")
+            var postMesh = (lib != null ? lib.FindMesh("mesh_174", "axis02Copper") : null)
+                        ?? Resources.Load<Mesh>("CogsImported/Models/mesh_174")
                         ?? Resources.Load<Mesh>("CogsImported/Models/axis02Copper");
             if (postMesh != null)
             {
@@ -47,7 +75,9 @@ namespace CogVR.VR
                 postGo.AddComponent<MeshRenderer>().sharedMaterial = brassMat;
             }
 
-            var gearLargeMesh = Resources.Load<Mesh>("CogsImported/Models/gear39") ?? Resources.Load<Mesh>("CogsImported/Models/gear16a");
+            var gearLargeMesh = (lib != null ? lib.FindMesh("gear39", "gear16a") : null)
+                             ?? Resources.Load<Mesh>("CogsImported/Models/gear39")
+                             ?? Resources.Load<Mesh>("CogsImported/Models/gear16a");
             if (gearLargeMesh != null)
             {
                 var gGo = new GameObject("PostGearLarge");
@@ -60,7 +90,9 @@ namespace CogVR.VR
                 _postGearLarge = gGo.transform;
             }
 
-            var gearSmallMesh = Resources.Load<Mesh>("CogsImported/Models/gear12") ?? Resources.Load<Mesh>("CogsImported/Models/gear03Dark");
+            var gearSmallMesh = (lib != null ? lib.FindMesh("gear12", "gear03Dark") : null)
+                             ?? Resources.Load<Mesh>("CogsImported/Models/gear12")
+                             ?? Resources.Load<Mesh>("CogsImported/Models/gear03Dark");
             if (gearSmallMesh != null)
             {
                 var gGo = new GameObject("PostGearSmall");
@@ -74,10 +106,10 @@ namespace CogVR.VR
             }
 
             // 2. 3D Clock Face + Ticking Hand
-            var faceMesh = Resources.Load<Mesh>("CogsImported/Models/clockFace");
-            var handMesh = Resources.Load<Mesh>("CogsImported/Models/clockHand");
-            var faceTex = Resources.Load<Texture2D>("CogsImported/Textures/uiHudClockTime-ipad");
-            var handTex = Resources.Load<Texture2D>("CogsImported/Textures/clockHand-ipad");
+            var faceMesh = (lib != null ? lib.FindMesh("clockFace") : null) ?? Resources.Load<Mesh>("CogsImported/Models/clockFace");
+            var handMesh = (lib != null ? lib.FindMesh("clockHand") : null) ?? Resources.Load<Mesh>("CogsImported/Models/clockHand");
+            var faceTex = (lib != null ? lib.FindTexture("uiHudClockTime-ipad", "uiHudClockTime") : null) ?? Resources.Load<Texture2D>("CogsImported/Textures/uiHudClockTime-ipad");
+            var handTex = (lib != null ? lib.FindTexture("clockHand-ipad", "clockHand") : null) ?? Resources.Load<Texture2D>("CogsImported/Textures/clockHand-ipad");
 
             if (faceMesh != null)
             {
@@ -117,8 +149,10 @@ namespace CogVR.VR
             }
 
             // 3. Rolling Digit Counters (Time MM:SS & Moves 000) beside the clock
-            var digitMesh = Resources.Load<Mesh>("CogsImported/Models/counterDigitPrefab");
-            var counterTex = Resources.Load<Texture2D>("CogsImported/Textures/counter")
+            var digitMesh = (lib != null ? lib.FindMesh("counterDigitPrefab") : null)
+                         ?? Resources.Load<Mesh>("CogsImported/Models/counterDigitPrefab");
+            var counterTex = (lib != null ? lib.FindTexture("counter", "counter-time-dial-ipad") : null)
+                          ?? Resources.Load<Texture2D>("CogsImported/Textures/counter")
                           ?? Resources.Load<Texture2D>("CogsImported/Textures/counter-time-dial-ipad");
 
             if (digitMesh != null)

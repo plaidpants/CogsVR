@@ -37,7 +37,79 @@ namespace CogVR.CogsData
         private readonly Dictionary<string, Texture2D> _importedTextures = new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, AudioClip> _importedAudio = new Dictionary<string, AudioClip>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, GameObject> _importedPrefabs = new Dictionary<string, GameObject>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, RuntimePrefabInfo> _runtimePrefabs = new Dictionary<string, RuntimePrefabInfo>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Material> _runtimePrefabMaterials = new Dictionary<string, Material>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Material> _materialCache = new Dictionary<string, Material>(StringComparer.OrdinalIgnoreCase);
+
+        public bool HasImportedAssets => _importedMeshes.Count > 0 && _importedTextures.Count > 0;
+        public event Action OnAssetsLoaded;
+
+        public void RegisterRuntimeTexture(string name, Texture2D tex)
+        {
+            if (!string.IsNullOrEmpty(name) && tex != null)
+                _importedTextures[name] = tex;
+        }
+
+        public void RegisterRuntimeMesh(string name, Mesh mesh)
+        {
+            if (!string.IsNullOrEmpty(name) && mesh != null)
+                _importedMeshes[name] = mesh;
+        }
+
+        public void RegisterRuntimeAudio(string name, AudioClip clip)
+        {
+            if (!string.IsNullOrEmpty(name) && clip != null)
+                _importedAudio[name] = clip;
+        }
+
+        public void RegisterRuntimePrefabInfo(RuntimePrefabInfo info)
+        {
+            if (info != null && !string.IsNullOrEmpty(info.Name))
+                _runtimePrefabs[info.Name] = info;
+        }
+
+        public Mesh FindMesh(params string[] names)
+        {
+            foreach (string n in names)
+            {
+                if (!string.IsNullOrEmpty(n) && _importedMeshes.TryGetValue(n, out var m))
+                    return m;
+            }
+            return null;
+        }
+
+        public Texture2D FindTexture(params string[] names)
+        {
+            foreach (string n in names)
+            {
+                if (string.IsNullOrEmpty(n)) continue;
+                var t = FindImportedTexture(n);
+                if (t != null) return t;
+            }
+            return null;
+        }
+
+        public IEnumerator EnsureAssetsReady(Action<string> onStatus, Action<bool, string> onComplete)
+        {
+            if (HasImportedAssets)
+            {
+                OnAssetsLoaded?.Invoke();
+                onComplete?.Invoke(true, "Ready");
+                yield break;
+            }
+
+            bool ok = false;
+            string msg = null;
+            yield return CogsRuntimeImporter.EnsureImportedAndLoad(this, onStatus, (success, statusMsg) =>
+            {
+                ok = success;
+                msg = statusMsg;
+            });
+
+            if (ok)
+                OnAssetsLoaded?.Invoke();
+            onComplete?.Invoke(ok, msg);
+        }
 
         private void Awake()
         {
@@ -103,9 +175,17 @@ namespace CogVR.CogsData
                 return null;
 
             var prefab = ResolvePrefab(puzzle, gadget);
-            if (prefab == null) return null;
-            var mr = prefab.GetComponentInChildren<MeshRenderer>();
-            return mr != null ? mr.sharedMaterial : null;
+            if (prefab != null)
+            {
+                var mr = prefab.GetComponentInChildren<MeshRenderer>();
+                return mr != null ? mr.sharedMaterial : null;
+            }
+
+            var rtPrefab = ResolveRuntimePrefabInfo(puzzle, gadget);
+            if (rtPrefab != null)
+                return GetOrCreateRuntimePrefabMaterial(rtPrefab);
+
+            return null;
         }
 
         public Vector3 ResolvePrefabMeshScale(PuzzleData puzzle, GadgetData gadget, Mesh resolvedMesh)
@@ -126,8 +206,98 @@ namespace CogVR.CogsData
                 }
             }
 
+            var rtPrefab = ResolveRuntimePrefabInfo(puzzle, gadget);
+            if (rtPrefab != null)
+                return new Vector3(rtPrefab.ScaleX, rtPrefab.ScaleY, rtPrefab.ScaleZ);
+
             // Imported .obj meshes in Unity have X negated on the Mesh asset and (-1, 1, 1) on the prefab child
             return new Vector3(-1f, 1f, 1f);
+        }
+
+        private Material GetOrCreateRuntimePrefabMaterial(RuntimePrefabInfo info)
+        {
+            if (info == null) return null;
+            if (_runtimePrefabMaterials.TryGetValue(info.Name, out var cached))
+                return cached;
+
+            Shader lit = (woodMaterial != null && woodMaterial.shader != null)
+                ? woodMaterial.shader
+                : (Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard"));
+            var mat = new Material(lit) { name = info.Name + "_Mat" };
+
+            Texture2D albedo = FindImportedTexture(info.BaseTexName);
+            if (albedo != null)
+            {
+                mat.mainTexture = albedo;
+                if (mat.HasProperty("_BaseMap")) mat.SetTexture("_BaseMap", albedo);
+            }
+
+            bool sameAsAlbedo = !string.IsNullOrEmpty(info.BumpTexName) &&
+                                string.Equals(info.BumpTexName, info.BaseTexName, StringComparison.OrdinalIgnoreCase);
+            Texture2D bump = sameAsAlbedo ? null : FindImportedTexture(info.BumpTexName);
+            if (bump != null && mat.HasProperty("_BumpMap"))
+            {
+                mat.SetTexture("_BumpMap", bump);
+                if (mat.HasProperty("_BumpScale")) mat.SetFloat("_BumpScale", 1.0f);
+                mat.EnableKeyword("_NORMALMAP");
+            }
+
+            _runtimePrefabMaterials[info.Name] = mat;
+            return mat;
+        }
+
+        private RuntimePrefabInfo ResolveRuntimePrefabInfo(PuzzleData puzzle, GadgetData gadget)
+        {
+            if (_runtimePrefabs.Count == 0) return null;
+
+            string matHint = ((!string.IsNullOrEmpty(gadget.LibMaterial) ? gadget.LibMaterial : gadget.MaterialId) ?? "").ToLowerInvariant();
+            string baseName = null;
+
+            var modelDef = FindModelDef(puzzle, gadget.MeshId);
+            if (modelDef != null && !string.IsNullOrEmpty(modelDef.MeshPath))
+                baseName = Path.GetFileNameWithoutExtension(modelDef.MeshPath);
+
+            if (string.IsNullOrEmpty(baseName))
+                baseName = gadget.LibMesh;
+
+            if (string.IsNullOrEmpty(baseName))
+                return null;
+
+            string lower = baseName.ToLowerInvariant();
+            if (lower == "balloon")
+            {
+                if (matHint.Contains("red") && _runtimePrefabs.TryGetValue("balloonRed", out var r)) return r;
+                if (matHint.Contains("blue") && _runtimePrefabs.TryGetValue("balloonBlue", out var b)) return b;
+                if (matHint.Contains("yellow") && _runtimePrefabs.TryGetValue("balloonYellow", out var y)) return y;
+                if (_runtimePrefabs.TryGetValue("balloonGreen", out var g)) return g;
+            }
+            if (lower == "bell01")
+            {
+                if (matHint.Contains("gold") && _runtimePrefabs.TryGetValue("chimeGold", out var cg)) return cg;
+                if (matHint.Contains("copper") && _runtimePrefabs.TryGetValue("chimeCopper", out var cc)) return cc;
+                if (_runtimePrefabs.TryGetValue("chimeSilver", out var cs)) return cs;
+            }
+            if (lower == "meshgear" || lower == "gear03")
+            {
+                if (matHint.Contains("gold") && _runtimePrefabs.TryGetValue("gear03gold", out var gg)) return gg;
+                if (matHint.Contains("copper") && _runtimePrefabs.TryGetValue("gear03Copper", out var gc)) return gc;
+                if (_runtimePrefabs.TryGetValue("gear03", out var gs)) return gs;
+            }
+
+            if (_runtimePrefabs.TryGetValue(baseName, out var exact))
+                return exact;
+
+            string alias = MapMeshAlias(baseName);
+            if (!string.IsNullOrEmpty(alias) && _runtimePrefabs.TryGetValue(alias, out var aliased))
+                return aliased;
+
+            string compact = lower.Replace("-", "").Replace("_", "");
+            foreach (var kv in _runtimePrefabs)
+            {
+                if (kv.Key.ToLowerInvariant().Replace("-", "").Replace("_", "") == compact)
+                    return kv.Value;
+            }
+            return null;
         }
 
         public GameObject ResolvePrefab(PuzzleData puzzle, GadgetData gadget)

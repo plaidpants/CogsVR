@@ -1,0 +1,1018 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+using AssetsTools.NET;
+using AssetsTools.NET.Extra;
+using AssetsTools.NET.Texture;
+using Fmod5Sharp;
+using StbImageWriteSharp;
+using UnityEngine;
+using UnityEngine.Networking;
+using Debug = UnityEngine.Debug;
+
+namespace CogVR.CogsData
+{
+    [Serializable]
+    public class RuntimePrefabInfo
+    {
+        public string Name;
+        public string MeshName;
+        public float ScaleX = 1f;
+        public float ScaleY = 1f;
+        public float ScaleZ = 1f;
+        public string BaseTexName;
+        public string BumpTexName;
+        public float ColorR = 1f;
+        public float ColorG = 1f;
+        public float ColorB = 1f;
+        public float ColorA = 1f;
+        public float Metallic = 0f;
+        public float Smoothness = 0.5f;
+    }
+
+    [Serializable]
+    public class RuntimePrefabCatalog
+    {
+        public List<RuntimePrefabInfo> Prefabs = new List<RuntimePrefabInfo>();
+    }
+
+    /// <summary>
+    /// On-device runtime importer for Meta Quest (Android) and PC.
+    /// Reads the user's legally owned Cogs_Data folder from Application.persistentDataPath/Cogs_Data
+    /// (or Steam on Windows), unpacks puzzles, loc files, textures, meshes, audio, and prefab metadata
+    /// into persistentDataPath/CogsCache, and loads them into CogsAssetLibrary at runtime.
+    /// </summary>
+    public static class CogsRuntimeImporter
+    {
+        private const string CacheVersion = "v2";
+
+        public static string PersistentDataRoot => Path.Combine(Application.persistentDataPath, "CogsData");
+        public static string CacheRoot => Path.Combine(Application.persistentDataPath, "CogsCache");
+        public static string ExpectedInstallPath => Path.Combine(Application.persistentDataPath, "Cogs_Data");
+
+        public static bool IsCacheReady()
+        {
+            string marker = Path.Combine(CacheRoot, "cache_version.txt");
+            string levelInfo = Path.Combine(PersistentDataRoot, "loc", "english", "levelInfo.txt");
+            return File.Exists(marker) &&
+                   File.ReadAllText(marker).Trim() == CacheVersion &&
+                   File.Exists(levelInfo);
+        }
+
+        public static string FindCogsDataDirectory()
+        {
+            var candidates = new List<string>
+            {
+                Path.Combine(Application.persistentDataPath, "Cogs_Data"),
+                Path.Combine(Application.persistentDataPath, "Cogs", "Cogs_Data"),
+                Application.persistentDataPath
+            };
+
+#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+            candidates.Add(@"C:\Program Files (x86)\Steam\steamapps\common\Cogs\Cogs_Data");
+            candidates.Add(@"C:\Program Files\Steam\steamapps\common\Cogs\Cogs_Data");
+#endif
+
+            foreach (string dir in candidates)
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
+                if (File.Exists(Path.Combine(dir, "resources.assets")) &&
+                    File.Exists(Path.Combine(dir, "sharedassets0.assets")))
+                {
+                    return dir;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Ensures Cogs assets are extracted into persistentDataPath/CogsCache (on first launch)
+        /// and then loads all meshes, textures, audio clips, and prefab metadata into CogsAssetLibrary.
+        /// Yields between items so VR head tracking remains smooth during first-time extraction.
+        /// </summary>
+        public static IEnumerator EnsureImportedAndLoad(
+            CogsAssetLibrary library,
+            Action<string> onStatus,
+            Action<bool, string> onComplete)
+        {
+            if (!IsCacheReady())
+            {
+                string cogsDataDir = FindCogsDataDirectory();
+                if (string.IsNullOrEmpty(cogsDataDir))
+                {
+                    string msg =
+                        "Cogs game files not found.\n" +
+                        "Copy your Steam 'Cogs_Data' folder to:\n" +
+                        ExpectedInstallPath + "\n" +
+                        "Then press Retry.";
+                    onStatus?.Invoke(msg);
+                    onComplete?.Invoke(false, msg);
+                    yield break;
+                }
+
+                bool extractOk = false;
+                string extractErr = null;
+                yield return ExtractAllCoroutine(cogsDataDir, onStatus, (ok, err) =>
+                {
+                    extractOk = ok;
+                    extractErr = err;
+                });
+
+                if (!extractOk)
+                {
+                    onStatus?.Invoke(extractErr ?? "Import failed.");
+                    onComplete?.Invoke(false, extractErr ?? "Import failed.");
+                    yield break;
+                }
+            }
+
+            yield return LoadFromCacheCoroutine(library, onStatus);
+            onComplete?.Invoke(true, "Ready");
+        }
+
+        private static IEnumerator ExtractAllCoroutine(
+            string cogsDataDir,
+            Action<string> onStatus,
+            Action<bool, string> onDone)
+        {
+            TextAsset tpkAsset = Resources.Load<TextAsset>("classdata");
+            byte[] tpkBytes = tpkAsset != null ? tpkAsset.bytes : null;
+            if (tpkBytes == null || tpkBytes.Length == 0)
+            {
+                string fallbackTpk = Path.Combine(Application.streamingAssetsPath, "classdata.tpk");
+                if (File.Exists(fallbackTpk))
+                    tpkBytes = File.ReadAllBytes(fallbackTpk);
+            }
+
+            if (tpkBytes == null || tpkBytes.Length == 0)
+            {
+                onDone?.Invoke(false, "Missing Resources/classdata.bytes in build. See setup guide.");
+                yield break;
+            }
+
+            string persistentRoot = PersistentDataRoot;
+            string cacheRoot = CacheRoot;
+            string puzzlesOut = Path.Combine(persistentRoot, "puzzles");
+            string locOut = Path.Combine(persistentRoot, "loc");
+            string texOut = Path.Combine(cacheRoot, "Textures");
+            string meshOut = Path.Combine(cacheRoot, "Meshes");
+            string audioOut = Path.Combine(cacheRoot, "Audio");
+            Directory.CreateDirectory(puzzlesOut);
+            Directory.CreateDirectory(locOut);
+            Directory.CreateDirectory(texOut);
+            Directory.CreateDirectory(meshOut);
+            Directory.CreateDirectory(audioOut);
+
+            // Run the entire CPU/IO extraction on a background thread so Quest VR head tracking never locks up
+            string bgStatus = "Importing Cogs puzzles & text...";
+            RuntimePrefabCatalog catalog = null;
+            string bgError = null;
+
+            var extractTask = Task.Run(() =>
+            {
+                try
+                {
+                    string resourcesAssets = Path.Combine(cogsDataDir, "resources.assets");
+                    int puzzleCount = ExtractPuzzlesFromResourcesAssets(resourcesAssets, puzzlesOut);
+
+                    string locSrc = Path.Combine(cogsDataDir, "StreamingAssets", "data", "loc");
+                    int locCount = Directory.Exists(locSrc) ? CopyTextFiles(locSrc, locOut) : 0;
+                    Debug.Log($"[CogVR] Runtime extracted {puzzleCount} puzzles and {locCount} loc files.");
+
+                    var am = new AssetsManager();
+                    using (var tpkMs = new MemoryStream(tpkBytes))
+                    {
+                        am.LoadClassPackage(tpkMs);
+                    }
+
+                    var seenTex = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var seenMesh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var seenAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var texNameMap = new Dictionary<long, string>();
+                    var meshNameMap = new Dictionary<long, string>();
+                    var pngWriter = new ImageWriter();
+
+                    string[] assetFiles = { "sharedassets0.assets", "resources.assets" };
+                    int texCount = 0;
+                    int meshCount = 0;
+                    int audioCount = 0;
+
+                    foreach (string fileName in assetFiles)
+                    {
+                        string fullPath = Path.Combine(cogsDataDir, fileName);
+                        if (!File.Exists(fullPath)) continue;
+
+                        bgStatus = $"Opening {fileName}...";
+                        var afileInst = am.LoadAssetsFile(fullPath, true);
+                        am.LoadClassDatabaseFromPackage(afileInst.file.Metadata.UnityVersion);
+
+                        // 2. Textures
+                        var texInfos = afileInst.file.GetAssetsOfType(AssetClassID.Texture2D);
+                        for (int i = 0; i < texInfos.Count; i++)
+                        {
+                            bgStatus = $"Importing textures ({texCount})...";
+                            if (ExtractSingleTexture(am, afileInst, texInfos[i], texOut, seenTex, texNameMap, pngWriter))
+                                texCount++;
+                        }
+
+                        // 3. Meshes
+                        var meshNameLookup = BuildMeshNameMap(am, afileInst);
+                        var meshInfos = afileInst.file.GetAssetsOfType(AssetClassID.Mesh);
+                        for (int i = 0; i < meshInfos.Count; i++)
+                        {
+                            bgStatus = $"Importing 3D meshes ({meshCount})...";
+                            if (ExtractSingleMesh(am, afileInst, meshInfos[i], meshNameLookup, meshOut, seenMesh, meshNameMap))
+                                meshCount++;
+                        }
+
+                        // 4. Audio
+                        var audioInfos = afileInst.file.GetAssetsOfType(AssetClassID.AudioClip);
+                        for (int i = 0; i < audioInfos.Count; i++)
+                        {
+                            bgStatus = $"Importing audio ({audioCount})...";
+                            if (ExtractSingleAudio(am, afileInst, audioInfos[i], audioOut, seenAudio))
+                                audioCount++;
+                        }
+                    }
+
+                    // 5. Prefab metadata (material + scale mappings)
+                    bgStatus = "Building prefab catalog...";
+                    string sharedPath = Path.Combine(cogsDataDir, "sharedassets0.assets");
+                    var builtCatalog = new RuntimePrefabCatalog();
+                    if (File.Exists(sharedPath))
+                    {
+                        var sharedInst = am.LoadAssetsFile(sharedPath, true);
+                        am.LoadClassDatabaseFromPackage(sharedInst.file.Metadata.UnityVersion);
+                        ExtractPrefabCatalog(am, sharedInst, meshNameMap, texNameMap, builtCatalog);
+                    }
+
+                    am.UnloadAll();
+                    catalog = builtCatalog;
+                    Debug.Log($"[CogVR] On-device import complete: {puzzleCount} puzzles, {texCount} textures, {meshCount} meshes, {audioCount} audio, {builtCatalog.Prefabs.Count} prefabs.");
+                }
+                catch (Exception ex)
+                {
+                    bgError = ex.Message;
+                    Debug.LogError($"[CogVR] Runtime import failed: {ex}");
+                }
+            });
+
+            string lastShown = null;
+            while (!extractTask.IsCompleted)
+            {
+                string cur = bgStatus;
+                if (cur != lastShown)
+                {
+                    lastShown = cur;
+                    onStatus?.Invoke(cur);
+                }
+                yield return null;
+            }
+
+            if (!string.IsNullOrEmpty(bgError) || catalog == null)
+            {
+                onDone?.Invoke(false, bgError ?? "Import failed.");
+                yield break;
+            }
+
+            File.WriteAllText(Path.Combine(cacheRoot, "prefabs.json"), JsonUtility.ToJson(catalog, true), Encoding.UTF8);
+            File.WriteAllText(Path.Combine(cacheRoot, "cache_version.txt"), CacheVersion, Encoding.UTF8);
+            onDone?.Invoke(true, null);
+        }
+
+        private static IEnumerator LoadFromCacheCoroutine(CogsAssetLibrary library, Action<string> onStatus)
+        {
+            string texDir = Path.Combine(CacheRoot, "Textures");
+            string meshDir = Path.Combine(CacheRoot, "Meshes");
+            string audioDir = Path.Combine(CacheRoot, "Audio");
+            string prefabsJsonPath = Path.Combine(CacheRoot, "prefabs.json");
+
+            var frameSw = Stopwatch.StartNew();
+            const long FrameBudgetMs = 6;
+
+            // 1. Load Textures (time-sliced to <= 6 ms/frame to keep VR head tracking smooth)
+            if (Directory.Exists(texDir))
+            {
+                string[] pngs = Directory.GetFiles(texDir, "*.png");
+                for (int i = 0; i < pngs.Length; i++)
+                {
+                    if (frameSw.ElapsedMilliseconds >= FrameBudgetMs)
+                    {
+                        onStatus?.Invoke($"Loading textures ({i}/{pngs.Length})...");
+                        yield return null;
+                        frameSw.Restart();
+                    }
+                    string name = Path.GetFileNameWithoutExtension(pngs[i]);
+                    bool isNormal = name.IndexOf("-normal", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    name.IndexOf("bump", StringComparison.OrdinalIgnoreCase) >= 0;
+                    byte[] bytes = File.ReadAllBytes(pngs[i]);
+                    var tex = new Texture2D(2, 2, UnityEngine.TextureFormat.RGBA32, mipChain: true, linear: isNormal);
+                    tex.name = name;
+                    if (tex.LoadImage(bytes, markNonReadable: false))
+                    {
+#if !UNITY_ANDROID && !UNITY_IOS
+                        // Desktop URP expects DXT5nm (R=255, G=Y, B=255, A=X); Android/Quest uses standard RGB tangent-space.
+                        if (isNormal)
+                        {
+                            Color32[] px = tex.GetPixels32();
+                            for (int p = 0; p < px.Length; p++)
+                            {
+                                byte nx = px[p].r;
+                                byte ny = px[p].g;
+                                px[p] = new Color32(255, ny, 255, nx);
+                            }
+                            tex.SetPixels32(px);
+                            tex.Apply(true, false);
+                        }
+#endif
+                        library.RegisterRuntimeTexture(name, tex);
+                    }
+                    else
+                    {
+                        UnityEngine.Object.Destroy(tex);
+                    }
+                }
+            }
+
+            // 2. Load Binary Meshes (time-sliced)
+            if (Directory.Exists(meshDir))
+            {
+                string[] meshFiles = Directory.GetFiles(meshDir, "*.cgmesh");
+                for (int i = 0; i < meshFiles.Length; i++)
+                {
+                    if (frameSw.ElapsedMilliseconds >= FrameBudgetMs)
+                    {
+                        onStatus?.Invoke($"Loading 3D meshes ({i}/{meshFiles.Length})...");
+                        yield return null;
+                        frameSw.Restart();
+                    }
+                    string name = Path.GetFileNameWithoutExtension(meshFiles[i]);
+                    Mesh mesh = ReadBinaryMesh(meshFiles[i], name);
+                    if (mesh != null)
+                        library.RegisterRuntimeMesh(name, mesh);
+                }
+            }
+
+            // 3. Load Prefab Metadata
+            if (File.Exists(prefabsJsonPath))
+            {
+                onStatus?.Invoke("Loading prefab materials...");
+                yield return null;
+                var catalog = JsonUtility.FromJson<RuntimePrefabCatalog>(File.ReadAllText(prefabsJsonPath));
+                if (catalog != null && catalog.Prefabs != null)
+                {
+                    foreach (var p in catalog.Prefabs)
+                        library.RegisterRuntimePrefabInfo(p);
+                }
+            }
+
+            // 4. Load Audio Clips
+            if (Directory.Exists(audioDir))
+            {
+                var audioFiles = new List<string>();
+                audioFiles.AddRange(Directory.GetFiles(audioDir, "*.ogg"));
+                audioFiles.AddRange(Directory.GetFiles(audioDir, "*.wav"));
+                for (int i = 0; i < audioFiles.Count; i++)
+                {
+                    if (i % 6 == 0)
+                        onStatus?.Invoke($"Loading audio ({i}/{audioFiles.Count})...");
+
+                    string path = audioFiles[i];
+                    string name = Path.GetFileNameWithoutExtension(path);
+                    string ext = Path.GetExtension(path).ToLowerInvariant();
+                    AudioType audioType = ext == ".wav" ? AudioType.WAV : AudioType.OGGVORBIS;
+                    string uri = "file://" + path.Replace("\\", "/");
+                    using (var req = UnityWebRequestMultimedia.GetAudioClip(uri, audioType))
+                    {
+                        yield return req.SendWebRequest();
+                        if (req.result == UnityWebRequest.Result.Success)
+                        {
+                            AudioClip clip = DownloadHandlerAudioClip.GetContent(req);
+                            if (clip != null)
+                            {
+                                clip.name = name;
+                                library.RegisterRuntimeAudio(name, clip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static bool ExtractSingleTexture(
+            AssetsManager am,
+            AssetsFileInstance afileInst,
+            AssetFileInfo info,
+            string outDir,
+            HashSet<string> seen,
+            Dictionary<long, string> texNameMap,
+            ImageWriter pngWriter)
+        {
+            try
+            {
+                var baseField = am.GetBaseField(afileInst, info);
+                var texFile = TextureFile.ReadTextureFile(baseField);
+                string name = Sanitize(texFile.m_Name);
+                if (string.IsNullOrEmpty(name))
+                    return false;
+
+                texNameMap[info.PathId] = name;
+                if (!seen.Add(name))
+                    return false;
+
+                byte[] rawPic = texFile.FillPictureData(afileInst);
+                if (rawPic == null || rawPic.Length == 0 || texFile.m_Width <= 0 || texFile.m_Height <= 0)
+                    return false;
+
+                byte[] rgba = texFile.DecodeTextureRaw(rawPic, useBgra: false);
+                if (rgba == null || rgba.Length == 0)
+                    return false;
+
+                // Un-swizzle DXT5nm normal maps to standard tangent-space RGB (R=X, G=Y, B=Z, A=255)
+                if (name.IndexOf("-normal", StringComparison.OrdinalIgnoreCase) >= 0 && rgba.Length >= 4 && rgba[0] == 255)
+                {
+                    for (int i = 0; i + 3 < rgba.Length; i += 4)
+                    {
+                        byte nx = rgba[i + 3];
+                        byte ny = rgba[i + 1];
+                        float fx = (nx / 255f) * 2f - 1f;
+                        float fy = (ny / 255f) * 2f - 1f;
+                        float fz = (float)Math.Sqrt(Math.Max(0f, Math.Min(1f, 1f - fx * fx - fy * fy)));
+                        rgba[i] = nx;
+                        rgba[i + 1] = ny;
+                        rgba[i + 2] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round((fz * 0.5f + 0.5f) * 255f)));
+                        rgba[i + 3] = 255;
+                    }
+                }
+
+                // DecodeTextureRaw outputs top-to-bottom rows, matching PNG row order directly (100% off main thread)
+                using (var fs = File.Open(Path.Combine(outDir, $"{name}.png"), FileMode.Create, FileAccess.Write))
+                {
+                    pngWriter.WritePng(rgba, texFile.m_Width, texFile.m_Height, ColorComponents.RedGreenBlueAlpha, fs);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[CogVR] Runtime skipped Texture2D {info.PathId}: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool ExtractSingleMesh(
+            AssetsManager am,
+            AssetsFileInstance afileInst,
+            AssetFileInfo info,
+            Dictionary<long, string> meshNames,
+            string outDir,
+            HashSet<string> seen,
+            Dictionary<long, string> meshNameMap)
+        {
+            try
+            {
+                var baseField = am.GetBaseField(afileInst, info);
+                string rawName = baseField["m_Name"].AsString;
+                string name = meshNames.TryGetValue(info.PathId, out string mapped)
+                    ? mapped
+                    : (rawName == "default" ? $"mesh_{info.PathId}" : Sanitize(rawName));
+
+                if (string.IsNullOrEmpty(name))
+                    return false;
+
+                meshNameMap[info.PathId] = name;
+                if (!seen.Add(name))
+                    return false;
+
+                var vertexData = baseField["m_VertexData"];
+                int vertexCount = vertexData["m_VertexCount"].AsInt;
+                byte[] vBytes = vertexData["m_DataSize"].AsByteArray;
+                var channels = vertexData["m_Channels"]["Array"];
+
+                if ((vBytes == null || vBytes.Length == 0) && !baseField["m_StreamData"].IsDummy)
+                {
+                    var stream = baseField["m_StreamData"];
+                    ulong offset = stream["offset"].AsULong;
+                    uint size = stream["size"].AsUInt;
+                    string resPath = stream["path"].AsString;
+                    if (size > 0 && !string.IsNullOrEmpty(resPath))
+                    {
+                        string resFile = Path.Combine(Path.GetDirectoryName(afileInst.path), Path.GetFileName(resPath));
+                        if (File.Exists(resFile))
+                        {
+                            using var fs = File.OpenRead(resFile);
+                            fs.Seek((long)offset, SeekOrigin.Begin);
+                            vBytes = new byte[size];
+                            fs.Read(vBytes, 0, (int)size);
+                        }
+                    }
+                }
+
+                if (vertexCount <= 0 || vBytes == null || vBytes.Length == 0 || channels.Children.Count == 0)
+                    return false;
+
+                int stride = 0;
+                foreach (var ch in channels.Children)
+                {
+                    int dim = ch["dimension"].AsByte & 0xF;
+                    if (ch["stream"].AsByte == 0 && dim > 0)
+                    {
+                        int end = ch["offset"].AsByte + dim * GetFormatByteSize(ch["format"].AsByte);
+                        if (end > stride) stride = end;
+                    }
+                }
+                if (stride <= 0 || stride * vertexCount > vBytes.Length)
+                    return false;
+
+                var posCh = channels[0];
+                var normCh = channels.Children.Count > 1 ? channels[1] : null;
+                var uvCh = channels.Children.Count > 4 ? channels[4] : null;
+
+                var verts = new Vector3[vertexCount];
+                var norms = normCh != null && (normCh["dimension"].AsByte & 0xF) >= 3 ? new Vector3[vertexCount] : null;
+                var uvs = uvCh != null && (uvCh["dimension"].AsByte & 0xF) >= 2 ? new Vector2[vertexCount] : null;
+
+                for (int v = 0; v < vertexCount; v++)
+                {
+                    int baseOff = v * stride;
+                    verts[v] = ReadVec3(vBytes, baseOff + posCh["offset"].AsByte, posCh["format"].AsByte);
+                    if (norms != null)
+                        norms[v] = ReadVec3(vBytes, baseOff + normCh["offset"].AsByte, normCh["format"].AsByte);
+                    if (uvs != null)
+                        uvs[v] = ReadVec2(vBytes, baseOff + uvCh["offset"].AsByte, uvCh["format"].AsByte);
+                }
+
+                byte[] idxBytes = baseField["m_IndexBuffer"]["Array"].AsByteArray;
+                int indexFormat = baseField["m_IndexFormat"].AsInt;
+                int idxCount = indexFormat == 0 ? idxBytes.Length / 2 : idxBytes.Length / 4;
+                var indices = new int[idxCount];
+                for (int k = 0; k < idxCount; k++)
+                {
+                    indices[k] = indexFormat == 0
+                        ? BitConverter.ToUInt16(idxBytes, k * 2)
+                        : BitConverter.ToInt32(idxBytes, k * 4);
+                }
+
+                WriteBinaryMesh(Path.Combine(outDir, $"{name}.cgmesh"), verts, norms, uvs, indices);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[CogVR] Runtime skipped Mesh {info.PathId}: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool ExtractSingleAudio(
+            AssetsManager am,
+            AssetsFileInstance afileInst,
+            AssetFileInfo info,
+            string outDir,
+            HashSet<string> seen)
+        {
+            try
+            {
+                var bf = am.GetBaseField(afileInst, info);
+                string name = Sanitize(bf["m_Name"].AsString);
+                if (string.IsNullOrEmpty(name) || !seen.Add(name))
+                    return false;
+
+                var res = bf["m_Resource"];
+                string source = res["m_Source"].AsString;
+                ulong offset = res["m_Offset"].AsULong;
+                ulong size = res["m_Size"].AsULong;
+                if (size == 0 || string.IsNullOrEmpty(source))
+                    return false;
+
+                string resPath = Path.Combine(Path.GetDirectoryName(afileInst.path), Path.GetFileName(source));
+                if (!File.Exists(resPath))
+                    return false;
+
+                byte[] fsbBytes = new byte[size];
+                using (var fs = File.OpenRead(resPath))
+                {
+                    fs.Seek((long)offset, SeekOrigin.Begin);
+                    fs.Read(fsbBytes, 0, (int)size);
+                }
+
+                var bank = FsbLoader.LoadFsbFromByteArray(fsbBytes);
+                if (bank != null &&
+                    bank.Samples.Count > 0 &&
+                    bank.Samples[0].RebuildAsStandardFileFormat(out byte[] decoded, out string ext))
+                {
+                    File.WriteAllBytes(Path.Combine(outDir, $"{name}.{ext}"), decoded);
+                    return true;
+                }
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[CogVR] Runtime skipped AudioClip {info.PathId}: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static void ExtractPrefabCatalog(
+            AssetsManager am,
+            AssetsFileInstance afileInst,
+            Dictionary<long, string> meshNameMap,
+            Dictionary<long, string> texNameMap,
+            RuntimePrefabCatalog catalog)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var tfInfo in afileInst.file.GetAssetsOfType(AssetClassID.Transform))
+            {
+                try
+                {
+                    var tfField = am.GetBaseField(afileInst, tfInfo);
+                    if (tfField["m_Father"]["m_PathID"].AsLong != 0)
+                        continue;
+
+                    var goExt = am.GetExtAsset(afileInst, tfField["m_GameObject"]);
+                    if (goExt.baseField == null) continue;
+
+                    string rootName = Sanitize(goExt.baseField["m_Name"].AsString);
+                    if (string.IsNullOrEmpty(rootName) || rootName == "default" || !seen.Add(rootName))
+                        continue;
+
+                    var info = new RuntimePrefabInfo { Name = rootName };
+                    if (FindFirstMeshAndMaterialRecursive(am, afileInst, tfField, goExt.baseField, Vector3.one, meshNameMap, texNameMap, info))
+                    {
+                        catalog.Prefabs.Add(info);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static bool FindFirstMeshAndMaterialRecursive(
+            AssetsManager am,
+            AssetsFileInstance afileInst,
+            AssetTypeValueField tfField,
+            AssetTypeValueField goField,
+            Vector3 parentScale,
+            Dictionary<long, string> meshNameMap,
+            Dictionary<long, string> texNameMap,
+            RuntimePrefabInfo outInfo)
+        {
+            var ls = tfField["m_LocalScale"];
+            Vector3 curScale = Vector3.Scale(parentScale, new Vector3(ls["x"].AsFloat, ls["y"].AsFloat, ls["z"].AsFloat));
+
+            bool foundMesh = false;
+            foreach (var compPtr in goField["m_Component"]["Array"].Children)
+            {
+                var compExt = am.GetExtAsset(afileInst, compPtr["component"]);
+                if (compExt.baseField == null) continue;
+
+                if (compExt.info.TypeId == (int)AssetClassID.MeshFilter)
+                {
+                    long meshId = compExt.baseField["m_Mesh"]["m_PathID"].AsLong;
+                    if (meshNameMap.TryGetValue(meshId, out string mName))
+                    {
+                        outInfo.MeshName = mName;
+                        outInfo.ScaleX = curScale.x;
+                        outInfo.ScaleY = curScale.y;
+                        outInfo.ScaleZ = curScale.z;
+                        foundMesh = true;
+                    }
+                }
+                else if (compExt.info.TypeId == (int)AssetClassID.MeshRenderer)
+                {
+                    var matArr = compExt.baseField["m_Materials"]["Array"].Children;
+                    if (matArr.Count > 0)
+                    {
+                        var matExt = am.GetExtAsset(afileInst, matArr[0]);
+                        if (matExt.baseField != null)
+                        {
+                            var saved = matExt.baseField["m_SavedProperties"];
+                            var texEnvs = saved["m_TexEnvs"]["Array"].Children;
+                            foreach (var te in texEnvs)
+                            {
+                                string prop = te["first"].AsString;
+                                var texPtr = te["second"]["m_Texture"];
+                                long texId = texPtr["m_PathID"].AsLong;
+                                if (texId != 0)
+                                {
+                                    string tName = null;
+                                    var texExt = am.GetExtAsset(afileInst, texPtr);
+                                    if (texExt.baseField != null)
+                                        tName = Sanitize(texExt.baseField["m_Name"].AsString);
+                                    if (string.IsNullOrEmpty(tName))
+                                        texNameMap.TryGetValue(texId, out tName);
+                                    if (!string.IsNullOrEmpty(tName))
+                                    {
+                                        if (prop == "_BaseMap" || prop == "_MainTex")
+                                            outInfo.BaseTexName = tName;
+                                        else if (prop == "_BumpMap")
+                                            outInfo.BumpTexName = tName;
+                                    }
+                                }
+                            }
+                            var floats = saved["m_Floats"]["Array"].Children;
+                            foreach (var fl in floats)
+                            {
+                                string prop = fl["first"].AsString;
+                                if (prop == "_Metallic") outInfo.Metallic = fl["second"].AsFloat;
+                                else if (prop == "_Smoothness") outInfo.Smoothness = fl["second"].AsFloat;
+                            }
+                            var colors = saved["m_Colors"]["Array"].Children;
+                            foreach (var cl in colors)
+                            {
+                                string prop = cl["first"].AsString;
+                                if (prop == "_BaseColor" || prop == "_Color")
+                                {
+                                    var c = cl["second"];
+                                    outInfo.ColorR = c["r"].AsFloat;
+                                    outInfo.ColorG = c["g"].AsFloat;
+                                    outInfo.ColorB = c["b"].AsFloat;
+                                    outInfo.ColorA = c["a"].AsFloat;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (foundMesh) return true;
+
+            foreach (var childPtr in tfField["m_Children"]["Array"].Children)
+            {
+                var childTfExt = am.GetExtAsset(afileInst, childPtr);
+                if (childTfExt.baseField == null) continue;
+                var childGoExt = am.GetExtAsset(afileInst, childTfExt.baseField["m_GameObject"]);
+                if (childGoExt.baseField == null) continue;
+
+                if (FindFirstMeshAndMaterialRecursive(am, afileInst, childTfExt.baseField, childGoExt.baseField, curScale, meshNameMap, texNameMap, outInfo))
+                    return true;
+            }
+            return false;
+        }
+
+        private static Dictionary<long, string> BuildMeshNameMap(AssetsManager am, AssetsFileInstance afileInst)
+        {
+            var map = new Dictionary<long, string>();
+            foreach (var mfInfo in afileInst.file.GetAssetsOfType(AssetClassID.MeshFilter))
+            {
+                try
+                {
+                    var mf = am.GetBaseField(afileInst, mfInfo);
+                    long meshId = mf["m_Mesh"]["m_PathID"].AsLong;
+                    if (meshId == 0 || map.ContainsKey(meshId)) continue;
+
+                    var goExt = am.GetExtAsset(afileInst, mf["m_GameObject"]);
+                    if (goExt.baseField == null) continue;
+                    string name = goExt.baseField["m_Name"].AsString;
+
+                    if (string.IsNullOrEmpty(name) || name == "default")
+                    {
+                        var comps = goExt.baseField["m_Component"]["Array"].Children;
+                        AssetTypeValueField tfField = null;
+                        foreach (var c in comps)
+                        {
+                            var compExt = am.GetExtAsset(afileInst, c["component"]);
+                            if (compExt.baseField != null && compExt.info.TypeId == (int)AssetClassID.Transform)
+                            {
+                                tfField = compExt.baseField;
+                                break;
+                            }
+                        }
+
+                        int guard = 0;
+                        while (tfField != null && guard++ < 8)
+                        {
+                            long fatherId = tfField["m_Father"]["m_PathID"].AsLong;
+                            if (fatherId == 0) break;
+                            var fatherTf = am.GetExtAsset(afileInst, tfField["m_Father"]);
+                            if (fatherTf.baseField == null) break;
+                            tfField = fatherTf.baseField;
+                            var parentGo = am.GetExtAsset(afileInst, tfField["m_GameObject"]);
+                            if (parentGo.baseField != null)
+                            {
+                                string candidate = parentGo.baseField["m_Name"].AsString;
+                                if (!string.IsNullOrEmpty(candidate) && candidate != "default")
+                                    name = candidate;
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(name) && name != "default")
+                        map[meshId] = Sanitize(name);
+                }
+                catch { }
+            }
+            return map;
+        }
+
+        private static void WriteBinaryMesh(string path, Vector3[] verts, Vector3[] norms, Vector2[] uvs, int[] indices)
+        {
+            using var bw = new BinaryWriter(File.Open(path, FileMode.Create, FileAccess.Write));
+            bw.Write(verts.Length);
+            bw.Write(norms != null);
+            bw.Write(uvs != null);
+            bw.Write(indices.Length);
+            for (int i = 0; i < verts.Length; i++)
+            {
+                bw.Write(verts[i].x);
+                bw.Write(verts[i].y);
+                bw.Write(verts[i].z);
+            }
+            if (norms != null)
+            {
+                for (int i = 0; i < norms.Length; i++)
+                {
+                    bw.Write(norms[i].x);
+                    bw.Write(norms[i].y);
+                    bw.Write(norms[i].z);
+                }
+            }
+            if (uvs != null)
+            {
+                for (int i = 0; i < uvs.Length; i++)
+                {
+                    bw.Write(uvs[i].x);
+                    bw.Write(uvs[i].y);
+                }
+            }
+            for (int i = 0; i < indices.Length; i++)
+                bw.Write(indices[i]);
+        }
+
+        private static Mesh ReadBinaryMesh(string path, string name)
+        {
+            try
+            {
+                using var br = new BinaryReader(File.OpenRead(path));
+                int vCount = br.ReadInt32();
+                bool hasNorms = br.ReadBoolean();
+                bool hasUvs = br.ReadBoolean();
+                int idxCount = br.ReadInt32();
+
+                var verts = new Vector3[vCount];
+                for (int i = 0; i < vCount; i++)
+                    verts[i] = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+
+                Vector3[] norms = null;
+                if (hasNorms)
+                {
+                    norms = new Vector3[vCount];
+                    for (int i = 0; i < vCount; i++)
+                        norms[i] = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                }
+
+                Vector2[] uvs = null;
+                if (hasUvs)
+                {
+                    uvs = new Vector2[vCount];
+                    for (int i = 0; i < vCount; i++)
+                        uvs[i] = new Vector2(br.ReadSingle(), br.ReadSingle());
+                }
+
+                var indices = new int[idxCount];
+                for (int i = 0; i < idxCount; i++)
+                    indices[i] = br.ReadInt32();
+
+                var mesh = new Mesh { name = name };
+                if (vCount > 65535)
+                    mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+                mesh.vertices = verts;
+                if (norms != null) mesh.normals = norms;
+                if (uvs != null) mesh.uv = uvs;
+                mesh.triangles = indices;
+                if (norms == null) mesh.RecalculateNormals();
+                mesh.RecalculateBounds();
+                if (uvs != null) mesh.RecalculateTangents();
+                return mesh;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[CogVR] Failed reading cached mesh {name}: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static int ExtractPuzzlesFromResourcesAssets(string assetsPath, string outDir)
+        {
+            byte[] data = File.ReadAllBytes(assetsPath);
+            byte[] signature = Encoding.ASCII.GetBytes("#cogs-puzzle v1.0");
+            int count = 0;
+
+            for (int i = 4; i <= data.Length - signature.Length; i++)
+            {
+                if (!MatchesAt(data, i, signature)) continue;
+
+                int scriptLen = BitConverter.ToInt32(data, i - 4);
+                if (scriptLen <= 0 || i + scriptLen > data.Length) continue;
+
+                string name = FindPrecedingAssetName(data, i - 4);
+                if (string.IsNullOrEmpty(name)) name = $"puzzle_{count}";
+
+                string scriptText = Encoding.UTF8.GetString(data, i, scriptLen);
+                File.WriteAllText(Path.Combine(outDir, $"{Sanitize(name)}.puzzle"), scriptText, Encoding.UTF8);
+                count++;
+                i += scriptLen;
+            }
+            return count;
+        }
+
+        private static string FindPrecedingAssetName(byte[] data, int scriptLenOffset)
+        {
+            for (int back = 8; back <= 96 && scriptLenOffset - back >= 0; back += 4)
+            {
+                int nameLen = BitConverter.ToInt32(data, scriptLenOffset - back);
+                if (nameLen <= 1 || nameLen > 64) continue;
+
+                int padded = (nameLen + 3) & ~3;
+                if (padded + 4 == back)
+                    return Encoding.UTF8.GetString(data, scriptLenOffset - back + 4, nameLen);
+            }
+            return null;
+        }
+
+        private static bool MatchesAt(byte[] data, int offset, byte[] pattern)
+        {
+            for (int j = 0; j < pattern.Length; j++)
+            {
+                if (data[offset + j] != pattern[j]) return false;
+            }
+            return true;
+        }
+
+        private static int CopyTextFiles(string srcDir, string dstDir)
+        {
+            int copied = 0;
+            foreach (string file in Directory.GetFiles(srcDir, "*.txt", SearchOption.AllDirectories))
+            {
+                string rel = file.Substring(srcDir.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string dest = Path.Combine(dstDir, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                File.Copy(file, dest, true);
+                copied++;
+            }
+            return copied;
+        }
+
+        private static int GetFormatByteSize(byte format) => format switch
+        {
+            0 => 4,
+            1 => 2,
+            2 => 1,
+            3 => 1,
+            4 => 2,
+            5 => 2,
+            6 => 1,
+            7 => 1,
+            8 => 2,
+            9 => 2,
+            10 => 4,
+            11 => 4,
+            _ => 4
+        };
+
+        private static float ReadComponent(byte[] buf, int off, byte format)
+        {
+            if (format == 1) return HalfToFloatManaged(BitConverter.ToUInt16(buf, off));
+            return BitConverter.ToSingle(buf, off);
+        }
+
+        private static float HalfToFloatManaged(ushort h)
+        {
+            int s = (h >> 15) & 1;
+            int e = (h >> 10) & 0x1F;
+            int f = h & 0x3FF;
+            if (e == 0)
+                return (s == 1 ? -1f : 1f) * (f / 1024f) * (1f / 16384f);
+            if (e == 31)
+                return f == 0 ? (s == 1 ? float.NegativeInfinity : float.PositiveInfinity) : float.NaN;
+            int bits = (s << 31) | ((e + 112) << 23) | (f << 13);
+            return BitConverter.ToSingle(BitConverter.GetBytes(bits), 0);
+        }
+
+        private static Vector3 ReadVec3(byte[] buf, int off, byte format)
+        {
+            int step = GetFormatByteSize(format);
+            return new Vector3(
+                ReadComponent(buf, off, format),
+                ReadComponent(buf, off + step, format),
+                ReadComponent(buf, off + step * 2, format));
+        }
+
+        private static Vector2 ReadVec2(byte[] buf, int off, byte format)
+        {
+            int step = GetFormatByteSize(format);
+            return new Vector2(
+                ReadComponent(buf, off, format),
+                ReadComponent(buf, off + step, format));
+        }
+
+        private static string Sanitize(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            foreach (char c in Path.GetInvalidFileNameChars())
+                s = s.Replace(c, '_');
+            return s.Trim();
+        }
+    }
+}

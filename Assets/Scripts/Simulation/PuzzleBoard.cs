@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using CogVR.CogsData;
 using CogVR.VR;
 using UnityEngine;
@@ -63,6 +65,12 @@ namespace CogVR.Simulation
         private AudioClip[] _gearConnectClips;
         private AudioClip[] _pipeConnectClips;
         private AudioClip[] _chimeClips;
+        private readonly AudioSource[] _sfxPool = new AudioSource[8];
+        private int _sfxPoolCursor;
+        private readonly int[] _nbScratch = new int[4];
+        private List<TuneRequirement> _cachedTuneReqs;
+        private readonly List<HammerNode> _cachedAllHammers = new List<HammerNode>();
+        private CancellationTokenSource _solveCts;
         private AudioClip _noChimeClip;
         private AudioClip _inflateClip;
         private AudioClip _deflateClip;
@@ -107,13 +115,46 @@ namespace CogVR.Simulation
 
         private void Start()
         {
+            _musicSource = gameObject.AddComponent<AudioSource>();
+            _musicSource.loop = true;
+            _musicSource.spatialBlend = 0f;
+            _musicSource.volume = 0.22f;
+
+            var gearLoopGo = new GameObject("GearLoopAudio");
+            gearLoopGo.transform.SetParent(transform, false);
+            _gearLoopSource = gearLoopGo.AddComponent<AudioSource>();
+            _gearLoopSource.loop = true;
+            _gearLoopSource.spatialBlend = 1.0f;
+            _gearLoopSource.dopplerLevel = 0f;
+            _gearLoopSource.minDistance = 0.25f;
+            _gearLoopSource.maxDistance = 4.0f;
+            _gearLoopSource.volume = 0f;
+
+            RefreshAudioClipsFromLibrary();
+
+            if (CogsAssetLibrary.Instance != null)
+                CogsAssetLibrary.Instance.OnAssetsLoaded += RefreshAudioClipsFromLibrary;
+        }
+
+        private void OnDestroy()
+        {
+            StopAutoSolver();
+            if (CogsAssetLibrary.Instance != null)
+                CogsAssetLibrary.Instance.OnAssetsLoaded -= RefreshAudioClipsFromLibrary;
+        }
+
+        public void RefreshAudioClipsFromLibrary()
+        {
             var assets = CogsAssetLibrary.Instance;
             _slideClips = ResolveClipSet(assets, new[] { "slide01", "slide02", "slide03" }, ProceduralAudio.CreateSlideClick());
             _gearConnectClips = ResolveClipSet(assets, new[] { "gearConnectFront1", "gearConnectFront2", "gearConnectFront3" }, _slideClips[0]);
             _pipeConnectClips = ResolveClipSet(assets, new[] { "pipeConnectFront1", "pipeConnectFront2", "pipeConnectFront3" }, _slideClips[0]);
 
-            if (solveClip == null)
-                solveClip = (assets != null ? assets.ResolveAudio("puzzleDone") : null) ?? ProceduralAudio.CreateVictoryChord();
+            var importedSolve = assets != null ? assets.ResolveAudio("puzzleDone") : null;
+            if (importedSolve != null)
+                solveClip = importedSolve;
+            else if (solveClip == null)
+                solveClip = ProceduralAudio.CreateVictoryChord();
 
             _noChimeClip = assets != null ? assets.ResolveAudio("nochime") : null;
             _inflateClip = assets != null ? assets.ResolveAudio("inflate") : null;
@@ -123,22 +164,12 @@ namespace CogVR.Simulation
             _ambient0Clip = assets != null ? assets.ResolveAudio("ambient0") : null;
             _ambient1Clip = assets != null ? assets.ResolveAudio("ambient1") : null;
 
-            _musicSource = gameObject.AddComponent<AudioSource>();
-            _musicSource.loop = true;
-            _musicSource.spatialBlend = 0f;
-            _musicSource.volume = 0.22f;
-
-            var gearLoopGo = new GameObject("GearLoopAudio");
-            gearLoopGo.transform.SetParent(transform, false);
-            _gearLoopSource = gearLoopGo.AddComponent<AudioSource>();
-            _gearLoopSource.clip = (assets != null ? assets.ResolveAudio("gear1", "gear2", "gear3") : null) ?? ProceduralAudio.CreateGearLoop();
-            _gearLoopSource.loop = true;
-            _gearLoopSource.spatialBlend = 1.0f;
-            _gearLoopSource.dopplerLevel = 0f;
-            _gearLoopSource.minDistance = 0.25f;
-            _gearLoopSource.maxDistance = 4.0f;
-            _gearLoopSource.volume = 0f;
-            _gearLoopSource.Play();
+            if (_gearLoopSource != null)
+            {
+                _gearLoopSource.clip = (assets != null ? assets.ResolveAudio("gear1", "gear2", "gear3") : null) ?? ProceduralAudio.CreateGearLoop();
+                if (!_gearLoopSource.isPlaying && _gearLoopSource.clip != null)
+                    _gearLoopSource.Play();
+            }
 
             _steamLoopClips = ResolveClipSet(assets, new[] { "hiss01", "hiss02", "hiss03" }, ProceduralAudio.CreateSteamLoop());
             _fireLoopClip = assets != null ? assets.ResolveAudio("fire", "rocketIgnite") : null;
@@ -354,6 +385,10 @@ namespace CogVR.Simulation
 
             // Align each hammer's contact angle directly with its actual 3D lever-tail tip in the driving gear's local plane
             ComputeHammer3DContactAngles();
+            _cachedTuneReqs = BuildTuneRequirements();
+            _cachedAllHammers.Clear();
+            foreach (var t in _allTiles)
+                _cachedAllHammers.AddRange(t.Hammers);
 
             // Initialize all gears with checkerboard half-tooth parity so stationary neighbors interlock
             InitializeGearParity();
@@ -657,6 +692,12 @@ namespace CogVR.Simulation
 
         public void StopAutoSolver()
         {
+            if (_solveCts != null)
+            {
+                _solveCts.Cancel();
+                _solveCts.Dispose();
+                _solveCts = null;
+            }
             if (_solveCoroutine != null)
             {
                 StopCoroutine(_solveCoroutine);
@@ -670,31 +711,47 @@ namespace CogVR.Simulation
             if (CurrentPuzzle == null || IsSolved) return;
 
             StopAutoSolver();
-
-            var moves = FindSlideSolution();
-            if (moves != null)
-            {
-                WasSolverUsed = true;
-                _solveCoroutine = StartCoroutine(PlaySolutionRoutine(moves));
-                OnAutoSolveStateChanged?.Invoke(true);
-            }
-            else
-            {
-                Debug.LogWarning($"[CogVR] Solver could not find a slide sequence for '{CurrentPuzzle.Name}' within search limit.");
-            }
+            _solveCts = new CancellationTokenSource();
+            _solveCoroutine = StartCoroutine(SolveAsyncAndPlayRoutine(_solveCts.Token));
+            OnAutoSolveStateChanged?.Invoke(true);
         }
 
-        private System.Collections.IEnumerator PlaySolutionRoutine(List<(TileInstance tile, SlideDirection dir)> moves)
+        private System.Collections.IEnumerator SolveAsyncAndPlayRoutine(CancellationToken ct)
         {
+            var searchTask = Task.Run(() => FindSlideSolution(ct), ct);
+            while (!searchTask.IsCompleted)
+            {
+                if (ct.IsCancellationRequested)
+                    yield break;
+                yield return null;
+            }
+
+            if (ct.IsCancellationRequested || searchTask.IsFaulted || searchTask.IsCanceled)
+            {
+                _solveCoroutine = null;
+                OnAutoSolveStateChanged?.Invoke(false);
+                yield break;
+            }
+
+            var moves = searchTask.Result;
+            if (moves == null)
+            {
+                Debug.LogWarning($"[CogVR] Solver could not find a slide sequence for '{CurrentPuzzle?.Name}' within search limit.");
+                _solveCoroutine = null;
+                OnAutoSolveStateChanged?.Invoke(false);
+                yield break;
+            }
+
+            WasSolverUsed = true;
             float stepDelay = moves.Count > 120 ? 0.07f : 0.14f;
             foreach (var (tile, dir) in moves)
             {
-                if (IsSolved || tile == null) break;
+                if (ct.IsCancellationRequested || IsSolved || tile == null) break;
                 TrySlideTile(tile, dir);
                 yield return new WaitForSeconds(stepDelay);
             }
 
-            if (!IsSolved && CurrentPuzzle != null)
+            if (!ct.IsCancellationRequested && !IsSolved && CurrentPuzzle != null)
             {
                 AlignChimePhasesForTuneSolution();
             }
@@ -860,7 +917,7 @@ namespace CogVR.Simulation
             float bestMaxErrMs = float.MaxValue;
 
             // Search candidate song reference times on the actual tooth lattices of all active tune gears
-            for (float tSongSec = 0.15f; tSongSec <= 4.20f; tSongSec += 0.02f)
+            for (float tSongSec = 0.15f; tSongSec <= 4.20f; tSongSec += 0.005f)
             {
                 var candidatePhases = new Dictionary<TileInstance, float>();
                 float maxErrMs = 0f;
@@ -911,8 +968,64 @@ namespace CogVR.Simulation
                 {
                     bestMaxErrMs = maxErrMs;
                     bestPhases = candidatePhases;
-                    if (bestMaxErrMs < 15f)
+                    if (bestMaxErrMs < 2f)
                         break;
+                }
+            }
+
+            // If integer tooth snapping still leaves > 20 ms skew (e.g. mixed-speed Simulchime II gear trains),
+            // align to the exact target phase anchored on the first chime gear so simultaneous bells strike dead-on.
+            if (bestPhases == null || bestMaxErrMs > 20f)
+            {
+                var tr0 = tuneReqs[0];
+                if (_slotOccupants.TryGetValue(tr0.PowerSourceSlot, out var g0) && g0 != null &&
+                    g0.HasGear && g0.HasAnyPegs && Mathf.Abs(g0.CurrentAngularSpeed) > 0.01f)
+                {
+                    float omega0 = g0.CurrentAngularSpeed;
+                    float curPolar0 = g0.PegPolarAnglesRad[0] - g0.GearPhaseRad;
+                    float travel0 = omega0 > 0f ? (curPolar0 - tr0.PowerAngle) : (tr0.PowerAngle - curPolar0);
+                    travel0 = Mathf.Repeat(travel0, Mathf.PI * 2f);
+                    float tSongSec = (travel0 / Mathf.Abs(omega0)) - (tr0.FirstOffsetMs * 0.001f);
+                    if (tSongSec < 0.25f)
+                        tSongSec += (Mathf.PI * 2f) / Mathf.Abs(omega0);
+
+                    var exactPhases = new Dictionary<TileInstance, float>();
+                    bool allExactOk = true;
+                    foreach (var tr in tuneReqs)
+                    {
+                        if (!_slotOccupants.TryGetValue(tr.PowerSourceSlot, out var gt) || gt == null ||
+                            !gt.HasGear || !gt.HasAnyPegs || Mathf.Abs(gt.CurrentAngularSpeed) <= 0.01f)
+                        {
+                            allExactOk = false;
+                            break;
+                        }
+                        float omega = gt.CurrentAngularSpeed;
+                        float tFirstSec = tSongSec + tr.FirstOffsetMs * 0.001f;
+                        float bestDist = float.MaxValue;
+                        float chosen = gt.GearPhaseRad;
+                        bool found = false;
+                        for (int p = 0; p < gt.PegPolarAnglesRad.Count; p++)
+                        {
+                            float want = gt.PegPolarAnglesRad[p] - tr.PowerAngle - omega * tFirstSec;
+                            float kRev = Mathf.Round((gt.GearPhaseRad - want) / (Mathf.PI * 2f));
+                            float cand = want + kRev * (Mathf.PI * 2f);
+                            float dist = Mathf.Abs(cand - gt.GearPhaseRad);
+                            if (dist < bestDist && DoesGearPhaseMatchTune(gt, omega, cand, tr.PowerAngle, tSongSec * 1000f, tr))
+                            {
+                                bestDist = dist;
+                                chosen = cand;
+                                found = true;
+                            }
+                        }
+                        if (!found)
+                        {
+                            allExactOk = false;
+                            break;
+                        }
+                        exactPhases[gt] = chosen;
+                    }
+                    if (allExactOk)
+                        bestPhases = exactPhases;
                 }
             }
 
@@ -1123,7 +1236,7 @@ namespace CogVR.Simulation
             return sb.ToString();
         }
 
-        private List<(TileInstance tile, SlideDirection dir)> FindSlideSolution()
+        private List<(TileInstance tile, SlideDirection dir)> FindSlideSolution(CancellationToken ct = default)
         {
             int slotCount = CurrentPuzzle.BoardSlots.Count;
             if (slotCount == 0 || CurrentPuzzle.FinishConditions.Count == 0) return null;
@@ -2418,6 +2531,7 @@ namespace CogVR.Simulation
 
             while (heap.Count > 0 && states.Count < MaxExpanded)
             {
+                if (ct.IsCancellationRequested) return null;
                 int curIdx = HeapPop();
                 sbyte[] curBoard = states[curIdx];
                 int curG = gCost[curIdx];
@@ -2535,8 +2649,10 @@ namespace CogVR.Simulation
                     return true;
                 }
 
-                // Occupied: if it's fixed (not movable), we cannot push through it.
+                // Occupied: if it's fixed (not movable) or wraps back into a full closed loop, we cannot push through it.
                 if (!_slotOccupants[next].IsMovable)
+                    return false;
+                if (chain.Contains(next) || chain.Count >= CurrentPuzzle.BoardSlots.Count)
                     return false;
 
                 cursor = next;
@@ -2569,24 +2685,28 @@ namespace CogVR.Simulation
             };
         }
 
-        private static void Play3DOneShotAt(AudioClip clip, Vector3 worldPos, float volume = 1f)
+        private void Play3DOneShotAt(AudioClip clip, Vector3 worldPos, float volume = 1f)
         {
             if (clip == null) return;
-            var go = new GameObject("Sfx3D");
-            go.transform.position = worldPos;
-            var src = go.AddComponent<AudioSource>();
-            src.clip = clip;
-            src.spatialBlend = 1.0f;
-            src.dopplerLevel = 0f;
-            src.minDistance = 0.25f;
-            src.maxDistance = 5.0f;
-            src.rolloffMode = AudioRolloffMode.Logarithmic;
-            src.volume = volume;
-            src.Play();
-            Destroy(go, clip.length + 0.05f);
+            AudioSource src = _sfxPool[_sfxPoolCursor];
+            if (src == null)
+            {
+                var go = new GameObject($"Sfx3D_{_sfxPoolCursor}");
+                go.transform.SetParent(transform, false);
+                src = go.AddComponent<AudioSource>();
+                src.spatialBlend = 1.0f;
+                src.dopplerLevel = 0f;
+                src.minDistance = 0.25f;
+                src.maxDistance = 5.0f;
+                src.rolloffMode = AudioRolloffMode.Logarithmic;
+                _sfxPool[_sfxPoolCursor] = src;
+            }
+            _sfxPoolCursor = (_sfxPoolCursor + 1) % _sfxPool.Length;
+            src.transform.position = worldPos;
+            src.PlayOneShot(clip, volume);
         }
 
-        private static void PlayRandomClipAt(AudioClip[] clips, Vector3 worldPos, float volume = 1f)
+        private void PlayRandomClipAt(AudioClip[] clips, Vector3 worldPos, float volume = 1f)
         {
             if (clips != null && clips.Length > 0)
             {
@@ -2886,9 +3006,13 @@ namespace CogVR.Simulation
                     else if (hammerTile.CurrentSlot >= 0 && hammerTile.CurrentSlot < CurrentPuzzle.BoardSlots.Count)
                     {
                         var slot = CurrentPuzzle.BoardSlots[hammerTile.CurrentSlot];
-                        int[] nb = { slot.Left, slot.Right, slot.Up, slot.Down };
-                        foreach (int n in nb)
+                        _nbScratch[0] = slot.Left;
+                        _nbScratch[1] = slot.Right;
+                        _nbScratch[2] = slot.Up;
+                        _nbScratch[3] = slot.Down;
+                        for (int k = 0; k < 4; k++)
                         {
+                            int n = _nbScratch[k];
                             if (n >= 0 && _slotOccupants.TryGetValue(n, out var adj) && adj.HasGear && adj.HasAnyPegs)
                             {
                                 gearTile = adj;
@@ -3151,9 +3275,9 @@ namespace CogVR.Simulation
                         break;
                     }
                     float spd = _allTiles[fc.Tile].CurrentAngularSpeed;
-                    string cmp = (fc.Comparison ?? "greaterThan").ToLowerInvariant();
-                    bool pass = cmp.StartsWith("less") ? (fc.TargetValue >= 0f ? Mathf.Abs(spd) < fc.TargetValue : spd < fc.TargetValue)
-                              : cmp.StartsWith("equal") ? Mathf.Abs(spd - fc.TargetValue) < 0.05f
+                    string cmp = fc.Comparison ?? "greaterThan";
+                    bool pass = cmp.StartsWith("less", StringComparison.OrdinalIgnoreCase) ? (fc.TargetValue >= 0f ? Mathf.Abs(spd) < fc.TargetValue : spd < fc.TargetValue)
+                              : cmp.StartsWith("equal", StringComparison.OrdinalIgnoreCase) ? Mathf.Abs(spd - fc.TargetValue) < 0.05f
                               : spd > fc.TargetValue;
                     if (!pass)
                     {
@@ -3252,12 +3376,10 @@ namespace CogVR.Simulation
 
         private bool AreAllTuneConditionsCurrentlyMet()
         {
-            var reqs = BuildTuneRequirements();
+            var reqs = _cachedTuneReqs ?? (_cachedTuneReqs = BuildTuneRequirements());
             if (reqs.Count == 0) return true;
 
-            var allHammers = new List<HammerNode>();
-            foreach (var t in _allTiles)
-                allHammers.AddRange(t.Hammers);
+            var allHammers = _cachedAllHammers;
 
             var activePairs = new List<(TuneRequirement req, TileInstance gear, float powerAngle)>();
 
@@ -3422,13 +3544,15 @@ namespace CogVR.Simulation
                 sizeOverLife.size = new ParticleSystem.MinMaxCurve(1f, sizeCurve);
             }
 
+            string particleTexName = isFire ? "particle-fire" : "steam";
             string particleTexPath = isFire ? "CogsImported/Textures/particle-fire" : "CogsImported/Textures/steam";
             var psr = steamGo.GetComponent<ParticleSystemRenderer>();
             var assets = CogsAssetLibrary.Instance;
+            Texture2D steamTex = (assets != null ? assets.FindTexture(particleTexName) : null)
+                              ?? Resources.Load<Texture2D>(particleTexPath);
             if (assets != null && assets.SteamParticleMaterial != null)
             {
                 var mat = new Material(assets.SteamParticleMaterial);
-                var steamTex = Resources.Load<Texture2D>(particleTexPath);
                 if (steamTex != null)
                 {
                     mat.mainTexture = steamTex;
@@ -3451,7 +3575,6 @@ namespace CogVR.Simulation
                 if (particleShader != null)
                 {
                     var mat = new Material(particleShader);
-                    var steamTex = Resources.Load<Texture2D>(particleTexPath);
                     if (steamTex != null)
                     {
                         mat.mainTexture = steamTex;

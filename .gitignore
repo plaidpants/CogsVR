@@ -30,10 +30,15 @@
 
 # Locally imported copyrighted Cogs assets (never commit!)
 /Assets/CogsImported/
+/Assets/CogsImported.meta
 /Assets/Resources/CogsImported/
+/Assets/Resources/CogsImported.meta
 /Assets/StreamingAssets/CogsData/
+/Assets/StreamingAssets/CogsData.meta
 /Assets/Editor/Plugins/*.dll
+/Assets/Editor/Plugins/*.dll.meta
 /Assets/Editor/Plugins/classdata.tpk
-/BuildQuest
+/Assets/Editor/Plugins/classdata.tpk.meta
+/BuildQuest/
 *.apk
 *.aab

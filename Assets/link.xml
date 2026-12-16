@@ -1,0 +1,9 @@
+<linker>
+  <assembly fullname="AssetsTools.NET" preserve="all" />
+  <assembly fullname="AssetsTools.NET.Texture" preserve="all" />
+  <assembly fullname="AssetRipper.TextureDecoder" preserve="all" />
+  <assembly fullname="Fmod5Sharp" preserve="all" />
+  <assembly fullname="OggVorbisEncoder" preserve="all" />
+  <assembly fullname="NAudio.Core" preserve="all" />
+  <assembly fullname="StbImageWriteSharp" preserve="all" />
+</linker>

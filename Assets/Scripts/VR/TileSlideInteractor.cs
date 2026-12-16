@@ -25,9 +25,18 @@ namespace CogVR.VR
             if (_board == null || _tile == null)
                 return;
 
-            // Compute preferred slide direction from interactor pointer offset if available
+            // Compute preferred slide direction from raycast hit point (or direct hand attach point)
             SlideDirection? preferred = null;
-            if (args.interactorObject is XRBaseInteractor baseInteractor)
+            if (args.interactorObject is XRRayInteractor rayInteractor &&
+                rayInteractor.TryGetCurrent3DRaycastHit(out RaycastHit hit))
+            {
+                Vector3 localHit = _tile.transform.InverseTransformPoint(hit.point);
+                if (Mathf.Abs(localHit.x) > Mathf.Abs(localHit.z) && Mathf.Abs(localHit.x) > 0.01f)
+                    preferred = localHit.x > 0 ? SlideDirection.Left : SlideDirection.Right;
+                else if (Mathf.Abs(localHit.z) > 0.01f)
+                    preferred = localHit.z > 0 ? SlideDirection.Down : SlideDirection.Up;
+            }
+            else if (args.interactorObject is XRBaseInteractor baseInteractor)
             {
                 Vector3 localHit = _tile.transform.InverseTransformPoint(baseInteractor.GetAttachTransform(this).position);
                 if (Mathf.Abs(localHit.x) > Mathf.Abs(localHit.z) && Mathf.Abs(localHit.x) > 0.01f)
