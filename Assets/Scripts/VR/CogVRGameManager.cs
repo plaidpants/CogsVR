@@ -90,7 +90,16 @@ namespace CogVR.VR
             yield return assetLibrary.LoadLevelCatalog(() =>
             {
                 if (assetLibrary.Levels.Count > 0)
+                {
                     LoadLevel(0);
+                }
+                else
+                {
+                    _waitingForCogsData = true;
+                    if (titleText != null) titleText.text = "Cogs VR Setup";
+                    if (statusText != null) statusText.text = "Failed to load levelInfo.txt from Cogs_Data. Press Retry.";
+                    if (_resetBtnLabel != null) _resetBtnLabel.text = "Retry";
+                }
             });
         }
 

@@ -48,7 +48,7 @@ namespace CogVR.CogsData
     /// </summary>
     public static class CogsRuntimeImporter
     {
-        private const string CacheVersion = "v2";
+        private const string CacheVersion = "v3";
 
         public static string PersistentDataRoot => Path.Combine(Application.persistentDataPath, "CogsData");
         public static string CacheRoot => Path.Combine(Application.persistentDataPath, "CogsCache");
@@ -237,6 +237,13 @@ namespace CogVR.CogsData
                             if (ExtractSingleAudio(am, afileInst, audioInfos[i], audioOut, seenAudio))
                                 audioCount++;
                         }
+
+                        // 4b. Embedded localization & font TextAssets (levelInfo.txt, stringLibrary.txt, font18.txt)
+                        if (fileName.Equals("resources.assets", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bgStatus = "Extracting level catalog & fonts...";
+                            ExtractEnglishLocFromTextAssets(am, afileInst, Path.Combine(locOut, "english"));
+                        }
                     }
 
                     // 5. Prefab metadata (material + scale mappings)
@@ -378,16 +385,16 @@ namespace CogVR.CogsData
                 audioFiles.AddRange(Directory.GetFiles(audioDir, "*.wav"));
                 for (int i = 0; i < audioFiles.Count; i++)
                 {
-                    if (i % 6 == 0)
-                        onStatus?.Invoke($"Loading audio ({i}/{audioFiles.Count})...");
+                    onStatus?.Invoke($"Loading audio ({i + 1}/{audioFiles.Count})...");
 
                     string path = audioFiles[i];
                     string name = Path.GetFileNameWithoutExtension(path);
                     string ext = Path.GetExtension(path).ToLowerInvariant();
                     AudioType audioType = ext == ".wav" ? AudioType.WAV : AudioType.OGGVORBIS;
-                    string uri = "file://" + path.Replace("\\", "/");
+                    string uri = new Uri(path).AbsoluteUri;
                     using (var req = UnityWebRequestMultimedia.GetAudioClip(uri, audioType))
                     {
+                        req.timeout = 5;
                         yield return req.SendWebRequest();
                         if (req.result == UnityWebRequest.Result.Success)
                         {
@@ -401,6 +408,7 @@ namespace CogVR.CogsData
                     }
                 }
             }
+            onStatus?.Invoke("Loading level catalog...");
         }
 
         private static bool ExtractSingleTexture(
@@ -890,6 +898,57 @@ namespace CogVR.CogsData
             {
                 Debug.LogWarning($"[CogVR] Failed reading cached mesh {name}: {ex.Message}");
                 return null;
+            }
+        }
+
+        private static void ExtractEnglishLocFromTextAssets(AssetsManager am, AssetsFileInstance afileInst, string englishOutDir)
+        {
+            Directory.CreateDirectory(englishOutDir);
+            string levelInfoDest = Path.Combine(englishOutDir, "levelInfo.txt");
+            string stringLibDest = Path.Combine(englishOutDir, "stringLibrary.txt");
+            string font18Dest = Path.Combine(englishOutDir, "font18.txt");
+
+            bool wroteLevelInfo = File.Exists(levelInfoDest);
+            bool wroteStringLib = File.Exists(stringLibDest);
+            bool wroteFont18 = File.Exists(font18Dest);
+
+            foreach (var info in afileInst.file.GetAssetsOfType(AssetClassID.TextAsset))
+            {
+                if (wroteLevelInfo && wroteStringLib && wroteFont18)
+                    break;
+                try
+                {
+                    var bf = am.GetBaseField(afileInst, info);
+                    string name = bf["m_Name"].AsString;
+                    if (!wroteLevelInfo && string.Equals(name, "levelInfo", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string text = bf["m_Script"].AsString;
+                        if (!string.IsNullOrEmpty(text) && text.IndexOf("Rearrange the gears", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            File.WriteAllText(levelInfoDest, text, Encoding.UTF8);
+                            wroteLevelInfo = true;
+                        }
+                    }
+                    else if (!wroteStringLib && string.Equals(name, "stringLibrary", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string text = bf["m_Script"].AsString;
+                        if (!string.IsNullOrEmpty(text) && text.IndexOf("CHALLENGE LOCKED", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            File.WriteAllText(stringLibDest, text, Encoding.UTF8);
+                            wroteStringLib = true;
+                        }
+                    }
+                    else if (!wroteFont18 && string.Equals(name, "font18", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string text = bf["m_Script"].AsString;
+                        if (!string.IsNullOrEmpty(text))
+                        {
+                            File.WriteAllText(font18Dest, text, Encoding.UTF8);
+                            wroteFont18 = true;
+                        }
+                    }
+                }
+                catch { }
             }
         }
 
