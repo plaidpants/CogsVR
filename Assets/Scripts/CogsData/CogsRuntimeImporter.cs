@@ -58,9 +58,38 @@ namespace CogVR.CogsData
         {
             string marker = Path.Combine(CacheRoot, "cache_version.txt");
             string levelInfo = Path.Combine(PersistentDataRoot, "loc", "english", "levelInfo.txt");
-            return File.Exists(marker) &&
-                   File.ReadAllText(marker).Trim() == CacheVersion &&
-                   File.Exists(levelInfo);
+            if (!(File.Exists(marker) &&
+                  File.ReadAllText(marker).Trim() == CacheVersion &&
+                  File.Exists(levelInfo)))
+                return false;
+
+            // If the Cogs_Data the cache was made from is still there and has changed (a newer copy was pushed),
+            // the cache is stale. If it has been deleted to save space, the cache stays in use.
+            string source = FindCogsDataDirectory();
+            if (string.IsNullOrEmpty(source)) return true;
+            string stampFile = Path.Combine(CacheRoot, SourceStampFile);
+            string stamp = SourceStamp(source);
+            if (!File.Exists(stampFile))
+            {
+                // caches made before the stamp existed: assume they match what is there now
+                File.WriteAllText(stampFile, stamp, Encoding.UTF8);
+                return true;
+            }
+            return File.ReadAllText(stampFile).Trim() == stamp;
+        }
+
+        private const string SourceStampFile = "source_stamp.txt";
+
+        /// <summary>Size and modification time of the asset files the cache is built from.</summary>
+        private static string SourceStamp(string cogsDataDir)
+        {
+            var sb = new StringBuilder();
+            foreach (string name in new[] { "resources.assets", "sharedassets0.assets" })
+            {
+                var fi = new FileInfo(Path.Combine(cogsDataDir, name));
+                if (fi.Exists) sb.Append(name).Append(':').Append(fi.Length).Append(':').Append(fi.LastWriteTimeUtc.Ticks).Append(';');
+            }
+            return sb.ToString();
         }
 
         public static string FindCogsDataDirectory()
@@ -102,6 +131,12 @@ namespace CogVR.CogsData
             if (!IsCacheReady())
             {
                 string cogsDataDir = FindCogsDataDirectory();
+                // a stale cache (changed Cogs_Data): start clean so no files from the old copy linger
+                if (!string.IsNullOrEmpty(cogsDataDir) && Directory.Exists(CacheRoot))
+                {
+                    try { Directory.Delete(CacheRoot, true); }
+                    catch (Exception ex) { Debug.LogWarning($"[CogVR] Couldn't clear the old cache: {ex.Message}"); }
+                }
                 if (string.IsNullOrEmpty(cogsDataDir))
                 {
                     string msg =
@@ -287,6 +322,7 @@ namespace CogVR.CogsData
             }
 
             File.WriteAllText(Path.Combine(cacheRoot, "prefabs.json"), JsonUtility.ToJson(catalog, true), Encoding.UTF8);
+            File.WriteAllText(Path.Combine(cacheRoot, SourceStampFile), SourceStamp(cogsDataDir), Encoding.UTF8);
             File.WriteAllText(Path.Combine(cacheRoot, "cache_version.txt"), CacheVersion, Encoding.UTF8);
             onDone?.Invoke(true, null);
         }
@@ -319,11 +355,18 @@ namespace CogVR.CogsData
                     byte[] bytes = File.ReadAllBytes(pngs[i]);
                     var tex = new Texture2D(2, 2, UnityEngine.TextureFormat.RGBA32, mipChain: true, linear: isNormal);
                     tex.name = name;
-                    if (tex.LoadImage(bytes, markNonReadable: false))
+#if !UNITY_ANDROID && !UNITY_IOS
+                    bool swizzle = isNormal;   // desktop normal maps are rewritten below, so they need their pixels once
+#else
+                    bool swizzle = false;
+#endif
+                    // Nothing reads these pixels on the CPU later (the credits read the font through the GPU),
+                    // so drop the CPU copy once uploaded: about half the texture memory on the Quest.
+                    if (tex.LoadImage(bytes, markNonReadable: !swizzle))
                     {
 #if !UNITY_ANDROID && !UNITY_IOS
                         // Desktop URP expects DXT5nm (R=255, G=Y, B=255, A=X); Android/Quest uses standard RGB tangent-space.
-                        if (isNormal)
+                        if (swizzle)
                         {
                             Color32[] px = tex.GetPixels32();
                             for (int p = 0; p < px.Length; p++)
@@ -333,7 +376,7 @@ namespace CogVR.CogsData
                                 px[p] = new Color32(255, ny, 255, nx);
                             }
                             tex.SetPixels32(px);
-                            tex.Apply(true, false);
+                            tex.Apply(true, true);
                         }
 #endif
                         library.RegisterRuntimeTexture(name, tex);
@@ -377,25 +420,39 @@ namespace CogVR.CogsData
                 }
             }
 
-            // 4. Load Audio Clips
+            // 4. Load Audio Clips: several requests in flight at once (they decode off the main thread), and the
+            //    big Ogg files (the music) kept compressed in memory and decoded as they play.
             if (Directory.Exists(audioDir))
             {
                 var audioFiles = new List<string>();
                 audioFiles.AddRange(Directory.GetFiles(audioDir, "*.ogg"));
                 audioFiles.AddRange(Directory.GetFiles(audioDir, "*.wav"));
-                for (int i = 0; i < audioFiles.Count; i++)
+                const int InFlight = 6;
+                const long KeepCompressedBytes = 512 * 1024;
+                var pending = new List<(UnityWebRequest req, string name)>();
+                int next = 0, done = 0;
+                while (done < audioFiles.Count)
                 {
-                    onStatus?.Invoke($"Loading audio ({i + 1}/{audioFiles.Count})...");
-
-                    string path = audioFiles[i];
-                    string name = Path.GetFileNameWithoutExtension(path);
-                    string ext = Path.GetExtension(path).ToLowerInvariant();
-                    AudioType audioType = ext == ".wav" ? AudioType.WAV : AudioType.OGGVORBIS;
-                    string uri = new Uri(path).AbsoluteUri;
-                    using (var req = UnityWebRequestMultimedia.GetAudioClip(uri, audioType))
+                    while (pending.Count < InFlight && next < audioFiles.Count)
                     {
-                        req.timeout = 5;
-                        yield return req.SendWebRequest();
+                        string path = audioFiles[next++];
+                        string ext = Path.GetExtension(path).ToLowerInvariant();
+                        AudioType audioType = ext == ".wav" ? AudioType.WAV : AudioType.OGGVORBIS;
+                        var req = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, audioType);
+                        if (audioType == AudioType.OGGVORBIS && new FileInfo(path).Length >= KeepCompressedBytes &&
+                            req.downloadHandler is DownloadHandlerAudioClip dh)
+                            dh.compressed = true;
+                        req.timeout = 10;
+                        req.SendWebRequest();
+                        pending.Add((req, Path.GetFileNameWithoutExtension(path)));
+                    }
+
+                    yield return null;
+
+                    for (int i = pending.Count - 1; i >= 0; i--)
+                    {
+                        var (req, name) = pending[i];
+                        if (!req.isDone) continue;
                         if (req.result == UnityWebRequest.Result.Success)
                         {
                             AudioClip clip = DownloadHandlerAudioClip.GetContent(req);
@@ -405,7 +462,15 @@ namespace CogVR.CogsData
                                 library.RegisterRuntimeAudio(name, clip);
                             }
                         }
+                        else
+                        {
+                            Debug.LogWarning($"[CogVR] Couldn't load cached audio '{name}': {req.error}");
+                        }
+                        req.Dispose();
+                        pending.RemoveAt(i);
+                        done++;
                     }
+                    onStatus?.Invoke($"Loading audio ({done}/{audioFiles.Count})...");
                 }
             }
             onStatus?.Invoke("Loading level catalog...");
@@ -514,7 +579,8 @@ namespace CogVR.CogsData
                             using var fs = File.OpenRead(resFile);
                             fs.Seek((long)offset, SeekOrigin.Begin);
                             vBytes = new byte[size];
-                            fs.Read(vBytes, 0, (int)size);
+                            if (ReadFully(fs, vBytes) < vBytes.Length)
+                                vBytes = null;   // cut short: skip this mesh rather than build it from zeros
                         }
                     }
                 }
@@ -603,7 +669,12 @@ namespace CogVR.CogsData
                 using (var fs = File.OpenRead(resPath))
                 {
                     fs.Seek((long)offset, SeekOrigin.Begin);
-                    fs.Read(fsbBytes, 0, (int)size);
+                    int got = ReadFully(fs, fsbBytes);
+                    if (got < fsbBytes.Length)
+                    {
+                        Debug.LogWarning($"[CogVR] Audio '{name}' is cut short in {Path.GetFileName(resPath)} ({got} of {fsbBytes.Length} bytes); skipped.");
+                        return false;
+                    }
                 }
 
                 var bank = FsbLoader.LoadFsbFromByteArray(fsbBytes);
@@ -988,6 +1059,19 @@ namespace CogVR.CogsData
                     return Encoding.UTF8.GetString(data, scriptLenOffset - back + 4, nameLen);
             }
             return null;
+        }
+
+        /// <summary>Stream.Read may return fewer bytes than asked for: keep reading until the buffer is full or the file ends.</summary>
+        private static int ReadFully(Stream fs, byte[] buffer)
+        {
+            int got = 0;
+            while (got < buffer.Length)
+            {
+                int n = fs.Read(buffer, got, buffer.Length - got);
+                if (n <= 0) break;
+                got += n;
+            }
+            return got;
         }
 
         private static bool MatchesAt(byte[] data, int offset, byte[] pattern)

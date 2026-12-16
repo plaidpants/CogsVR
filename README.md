@@ -31,7 +31,7 @@ Play all **51 original 2D and 3D steampunk contraptions**—flat boards, two-sid
    adb push "C:\Program Files (x86)\Steam\steamapps\common\Cogs\Cogs_Data" /sdcard/Android/data/com.SwivelChairGames.CogsVR/files/
    ```
    *(You can also copy it over USB in Windows File Explorer under `Quest → Internal shared storage → Android → data → com.SwivelChairGames.CogsVR → files → Cogs_Data`. If the folder doesn't exist yet, launch CogsVR once so Android creates it.)*
-3. **Launch CogsVR:** On first launch, the headset will unpack and cache your *Cogs* assets automatically (~15–30 seconds). Every launch after that loads directly from cache.
+3. **Launch CogsVR:** On first launch, the headset will unpack and cache your *Cogs* assets automatically (~15–30 seconds). Every launch after that loads directly from cache. If you later copy a different `Cogs_Data` over the old one, CogsVR notices the change and re-imports on the next launch. Once imported, you can delete `Cogs_Data` from the headset to save space; the cache keeps working.
 
 ---
 
@@ -59,3 +59,4 @@ Play all **51 original 2D and 3D steampunk contraptions**—flat boards, two-sid
 ## Credits & Open-Source Libraries
 - **Original Game:** *Cogs* by Lazy 8 Studios (all original game assets belong to their respective copyright holders).
 - **Runtime Asset Extraction:** [AssetsTools.NET](https://github.com/nesrak1/AssetsTools.NET), [AssetRipper.TextureDecoder](https://github.com/AssetRipper/TextureDecoder), [Fmod5Sharp](https://github.com/SamboyCoding/Fmod5Sharp), and [StbImageWriteSharp](https://github.com/StbSharp/StbImageWriteSharp).
+- **Full list and licenses:** every bundled library, its version and license is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

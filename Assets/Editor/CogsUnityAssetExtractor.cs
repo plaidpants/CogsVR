@@ -19,10 +19,11 @@ namespace CogVR.Editor
     {
         public static (int textures, int meshes, int audio, int prefabs) ExtractAll(string cogsDataDir)
         {
-            string tpkPath = Path.Combine(Application.dataPath, "Editor/Plugins/classdata.tpk");
+            // The same class database the on-device importer uses (committed as a Resources TextAsset)
+            string tpkPath = Path.Combine(Application.dataPath, "Resources/classdata.bytes");
             if (!File.Exists(tpkPath))
             {
-                Debug.LogError($"[CogVR] Missing classdata.tpk at {tpkPath}");
+                Debug.LogError($"[CogVR] Missing class database at {tpkPath}");
                 return (0, 0, 0, 0);
             }
 

@@ -35,10 +35,6 @@
 /Assets/Resources/CogsImported.meta
 /Assets/StreamingAssets/CogsData/
 /Assets/StreamingAssets/CogsData.meta
-/Assets/Editor/Plugins/*.dll
-/Assets/Editor/Plugins/*.dll.meta
-/Assets/Editor/Plugins/classdata.tpk
-/Assets/Editor/Plugins/classdata.tpk.meta
 /BuildQuest/
 *.apk
 *.aab

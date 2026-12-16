@@ -71,6 +71,7 @@ namespace CogVR.Simulation
         private List<TuneRequirement> _cachedTuneReqs;
         private readonly List<HammerNode> _cachedAllHammers = new List<HammerNode>();
         private CancellationTokenSource _solveCts;
+        private bool _searchRunning;   // the background search is reading its board copy: player slides wait
         private AudioClip _noChimeClip;
         private AudioClip _inflateClip;
         private AudioClip _deflateClip;
@@ -692,6 +693,7 @@ namespace CogVR.Simulation
 
         public void StopAutoSolver()
         {
+            _searchRunning = false;   // a cancelled search may still finish in the background, but nothing uses it
             if (_solveCts != null)
             {
                 _solveCts.Cancel();
@@ -716,15 +718,55 @@ namespace CogVR.Simulation
             OnAutoSolveStateChanged?.Invoke(true);
         }
 
+        /// <summary>
+        /// Everything the solver reads about the current board, copied on the main thread so the background search
+        /// never sees the live collections change under it (a player slide, or ClearBoard on a level change).
+        /// The tiles' own configuration (gear/pipe layers, pegs, names) is fixed once a puzzle is built.
+        /// </summary>
+        private sealed class SolverSnapshot
+        {
+            public PuzzleData Puzzle;
+            public List<TileInstance> AllTiles;
+            public Dictionary<int, TileInstance> SlotOccupants;
+            public int[] TileSlots;                 // CurrentSlot of AllTiles[i] at the moment of the copy
+            public List<TuneRequirement> TuneReqs;
+        }
+
+        private SolverSnapshot TakeSolverSnapshot()
+        {
+            var tiles = new List<TileInstance>(_allTiles);
+            var slots = new int[tiles.Count];
+            for (int i = 0; i < tiles.Count; i++)
+                slots[i] = tiles[i] != null ? tiles[i].CurrentSlot : -1;
+            return new SolverSnapshot
+            {
+                Puzzle = CurrentPuzzle,
+                AllTiles = tiles,
+                SlotOccupants = new Dictionary<int, TileInstance>(_slotOccupants),
+                TileSlots = slots,
+                TuneReqs = BuildTuneRequirements(),
+            };
+        }
+
         private System.Collections.IEnumerator SolveAsyncAndPlayRoutine(CancellationToken ct)
         {
-            var searchTask = Task.Run(() => FindSlideSolution(ct), ct);
+            // Copy the board here on the main thread; tile slides are refused while the search runs (TrySlideTile).
+            var snapshot = TakeSolverSnapshot();
+            _searchRunning = true;
+            var searchTask = Task.Run(() => FindSlideSolution(snapshot, ct), ct);
             while (!searchTask.IsCompleted)
             {
                 if (ct.IsCancellationRequested)
+                {
+                    _searchRunning = false;
                     yield break;
+                }
                 yield return null;
             }
+            _searchRunning = false;
+
+            if (searchTask.IsFaulted)
+                Debug.LogError($"[CogVR] Solver failed for '{CurrentPuzzle?.Name}': {searchTask.Exception?.GetBaseException()}");
 
             if (ct.IsCancellationRequested || searchTask.IsFaulted || searchTask.IsCanceled)
             {
@@ -1236,18 +1278,25 @@ namespace CogVR.Simulation
             return sb.ToString();
         }
 
-        private List<(TileInstance tile, SlideDirection dir)> FindSlideSolution(CancellationToken ct = default)
+        /// <summary>
+        /// Runs on a worker thread: reads only the snapshot (never the live board fields), so player input and
+        /// level changes on the main thread can't change what it is looking at.
+        /// </summary>
+        private List<(TileInstance tile, SlideDirection dir)> FindSlideSolution(SolverSnapshot snap, CancellationToken ct = default)
         {
-            int slotCount = CurrentPuzzle.BoardSlots.Count;
-            if (slotCount == 0 || CurrentPuzzle.FinishConditions.Count == 0) return null;
+            var puzzle = snap.Puzzle;
+            var allTiles = snap.AllTiles;
+            var slotOccupants = snap.SlotOccupants;
+            int slotCount = puzzle.BoardSlots.Count;
+            if (slotCount == 0 || puzzle.FinishConditions.Count == 0) return null;
 
-            var tuneReqs = BuildTuneRequirements();
+            var tuneReqs = snap.TuneReqs;
 
             var movableSlots = new List<int>();
             var slotToCompact = new Dictionary<int, int>();
             for (int s = 0; s < slotCount; s++)
             {
-                if (HasMovableSlot(CurrentPuzzle, s))
+                if (HasMovableSlot(puzzle, s))
                 {
                     slotToCompact[s] = movableSlots.Count;
                     movableSlots.Add(s);
@@ -1265,7 +1314,7 @@ namespace CogVR.Simulation
             for (int c = 0; c < m; c++)
             {
                 int slotIdx = movableSlots[c];
-                if (_slotOccupants.TryGetValue(slotIdx, out var occ) && occ.IsMovable)
+                if (slotOccupants.TryGetValue(slotIdx, out var occ) && occ.IsMovable)
                 {
                     if (movableTiles.Count >= 125) return null;
                     int tid = movableTiles.Count;
@@ -1277,7 +1326,7 @@ namespace CogVR.Simulation
 
             if (movableTiles.Count == 0) return null;
 
-            int totalTiles = _allTiles.Count;
+            int totalTiles = allTiles.Count;
             var fixedSlotOfTile = new int[totalTiles];
             var fixedOccupantOfSlot = new int[slotCount];
             for (int s = 0; s < slotCount; s++) fixedOccupantOfSlot[s] = -1;
@@ -1285,7 +1334,7 @@ namespace CogVR.Simulation
             var movableToAllIdx = new int[movableTiles.Count];
             for (int i = 0; i < totalTiles; i++)
             {
-                var t = _allTiles[i];
+                var t = allTiles[i];
                 if (t != null && tileToMovableId.TryGetValue(t, out int mid))
                 {
                     movableToAllIdx[mid] = i;
@@ -1293,7 +1342,7 @@ namespace CogVR.Simulation
                 }
                 else
                 {
-                    int fs = t != null ? t.CurrentSlot : -1;
+                    int fs = t != null ? snap.TileSlots[i] : -1;
                     fixedSlotOfTile[i] = fs;
                     if (fs >= 0 && fs < slotCount)
                         fixedOccupantOfSlot[fs] = i;
@@ -1302,10 +1351,10 @@ namespace CogVR.Simulation
 
             // Build canonical functional equivalence classes so identical wood/pipe/gear tiles collapse factorial state blowup
             var targetedTiles = new HashSet<int>();
-            foreach (var fc in CurrentPuzzle.FinishConditions)
+            foreach (var fc in puzzle.FinishConditions)
                 if (fc.Tile >= 0) targetedTiles.Add(fc.Tile);
             for (int i = 0; i < totalTiles; i++)
-                if (_allTiles[i].RequiresSteam && _allTiles[i].SteamPowerTile >= 0) targetedTiles.Add(_allTiles[i].SteamPowerTile);
+                if (allTiles[i].RequiresSteam && allTiles[i].SteamPowerTile >= 0) targetedTiles.Add(allTiles[i].SteamPowerTile);
 
             var sigToClass = new Dictionary<string, byte>();
             var tileClass = new byte[movableTiles.Count];
@@ -1333,7 +1382,7 @@ namespace CogVR.Simulation
 
             for (int c = 0; c < m; c++)
             {
-                var slot = CurrentPuzzle.BoardSlots[movableSlots[c]];
+                var slot = puzzle.BoardSlots[movableSlots[c]];
                 for (int d = 0; d < 4; d++)
                 {
                     if (CanSlideInDirection(slot, allDirs[d]))
@@ -1360,7 +1409,7 @@ namespace CogVR.Simulation
                     slotDist[i, j] = (i == j) ? 0 : 50;
             for (int s = 0; s < slotCount; s++)
             {
-                var sl = CurrentPuzzle.BoardSlots[s];
+                var sl = puzzle.BoardSlots[s];
                 int[] nb = { sl.Left, sl.Right, sl.Up, sl.Down };
                 foreach (int ns in nb)
                     if (ns >= 0 && ns < slotCount) { slotDist[s, ns] = 1; slotDist[ns, s] = 1; }
@@ -1379,7 +1428,7 @@ namespace CogVR.Simulation
             for (int i = 0; i < totalTiles; i++)
             {
                 tileFirstNode[i] = nodeRef.Count;
-                var layers = _allTiles[i].PipeLayers;
+                var layers = allTiles[i].PipeLayers;
                 tileNodeCount[i] = layers.Count;
                 for (int l = 0; l < layers.Count; l++)
                 {
@@ -1466,7 +1515,7 @@ namespace CogVR.Simulation
                     }
 
                     if (sIdx < 0 || sIdx >= slotCount) continue;
-                    var slot = CurrentPuzzle.BoardSlots[sIdx];
+                    var slot = puzzle.BoardSlots[sIdx];
                     int[] nb = { slot.Left, slot.Right, slot.Up, slot.Down };
                     for (int d = 0; d < 4; d++)
                     {
@@ -1523,7 +1572,7 @@ namespace CogVR.Simulation
                         }
 
                         if (sIdx < 0 || sIdx >= slotCount) continue;
-                        var slot = CurrentPuzzle.BoardSlots[sIdx];
+                        var slot = puzzle.BoardSlots[sIdx];
                         int[] nb = { slot.Left, slot.Right, slot.Up, slot.Down };
                         for (int d = 0; d < 4; d++)
                         {
@@ -1567,7 +1616,7 @@ namespace CogVR.Simulation
                     int ti = nodeTileIdx[n];
                     tilePowered[ti] = true;
                     int cLeaks = nodeCompId[n] >= 0 ? compLeaks[nodeCompId[n]] : 0;
-                    int req = nodeRef[n].RequiredColor > 0 ? nodeRef[n].RequiredColor : _allTiles[ti].RequiredColor;
+                    int req = nodeRef[n].RequiredColor > 0 ? nodeRef[n].RequiredColor : allTiles[ti].RequiredColor;
                     if (cLeaks == 0 && (req <= 0 || nodeColor[n] == req))
                         tilePressurized[ti] = true;
                 }
@@ -1576,7 +1625,7 @@ namespace CogVR.Simulation
                 simQ.Clear();
                 for (int i = 0; i < totalTiles; i++)
                 {
-                    var t = _allTiles[i];
+                    var t = allTiles[i];
                     if (!t.IsEngine) continue;
                     if (t.RequiresSteam)
                     {
@@ -1590,7 +1639,7 @@ namespace CogVR.Simulation
                             int sIdx = tileSlot[i];
                             if (sIdx >= 0 && sIdx < slotCount)
                             {
-                                var slot = CurrentPuzzle.BoardSlots[sIdx];
+                                var slot = puzzle.BoardSlots[sIdx];
                                 int[] nb = { slot.Left, slot.Right, slot.Up, slot.Down };
                                 foreach (int n in nb)
                                     if (n >= 0 && slotOccupant[n] >= 0 && tilePressurized[slotOccupant[n]]) { steamOk = true; break; }
@@ -1608,9 +1657,9 @@ namespace CogVR.Simulation
                     int cur = simQ.Dequeue();
                     int sIdx = tileSlot[cur];
                     if (sIdx < 0 || sIdx >= slotCount) continue;
-                    var slot = CurrentPuzzle.BoardSlots[sIdx];
+                    var slot = puzzle.BoardSlots[sIdx];
                     int[] nb = { slot.Left, slot.Right, slot.Up, slot.Down };
-                    var curLayers = _allTiles[cur].GearLayers;
+                    var curLayers = allTiles[cur].GearLayers;
                     for (int li = 0; li < curLayers.Count; li++)
                     {
                         var gl = curLayers[li];
@@ -1618,8 +1667,8 @@ namespace CogVR.Simulation
                         {
                             if (nIdx < 0) continue;
                             int nbTileIdx = slotOccupant[nIdx];
-                            if (nbTileIdx < 0 || gearVisited[nbTileIdx] || !_allTiles[nbTileIdx].HasGear) continue;
-                            var nbLayers = _allTiles[nbTileIdx].GearLayers;
+                            if (nbTileIdx < 0 || gearVisited[nbTileIdx] || !allTiles[nbTileIdx].HasGear) continue;
+                            var nbLayers = allTiles[nbTileIdx].GearLayers;
                             for (int nli = 0; nli < nbLayers.Count; nli++)
                             {
                                 var ngl = nbLayers[nli];
@@ -1639,7 +1688,7 @@ namespace CogVR.Simulation
                 int metCount = 0;
                 locHeuristic = 0;
 
-                foreach (var fc in CurrentPuzzle.FinishConditions)
+                foreach (var fc in puzzle.FinishConditions)
                 {
                     if (fc.Type.Equals("noTouch", StringComparison.OrdinalIgnoreCase) ||
                         fc.Type.Equals("tune", StringComparison.OrdinalIgnoreCase))
@@ -1678,7 +1727,7 @@ namespace CogVR.Simulation
                         int targetSlot = Mathf.RoundToInt(fc.TargetValue);
                         string expected = fc.Extra.TryGetValue("name", out string n) ? n : string.Empty;
                         pass = targetSlot >= 0 && targetSlot < slotCount && slotOccupant[targetSlot] >= 0 &&
-                               string.Equals(_allTiles[slotOccupant[targetSlot]].Data.Name, expected, StringComparison.OrdinalIgnoreCase);
+                               string.Equals(allTiles[slotOccupant[targetSlot]].Data.Name, expected, StringComparison.OrdinalIgnoreCase);
                         if (!pass && slotToCompact.TryGetValue(targetSlot, out int dstC))
                         {
                             int bestD = 20;
@@ -1696,8 +1745,8 @@ namespace CogVR.Simulation
                         pass = tilePowered[fc.Tile];
                         if (!pass)
                         {
-                            int targetPipeTile = _allTiles[fc.Tile].RequiresSteam && _allTiles[fc.Tile].SteamPowerTile >= 0
-                                ? _allTiles[fc.Tile].SteamPowerTile : fc.Tile;
+                            int targetPipeTile = allTiles[fc.Tile].RequiresSteam && allTiles[fc.Tile].SteamPowerTile >= 0
+                                ? allTiles[fc.Tile].SteamPowerTile : fc.Tile;
                             int ts = tileSlot[targetPipeTile];
                             if (ts >= 0)
                             {
@@ -1750,16 +1799,16 @@ namespace CogVR.Simulation
                     {
                         int occ = slotOccupant[tr.PowerSourceSlot];
                         if (occ >= 0)
-                            pass = DoesGearMatchTuneIntervalsAnyPhase(_allTiles[occ], angularSpeed[occ], tr);
+                            pass = DoesGearMatchTuneIntervalsAnyPhase(allTiles[occ], angularSpeed[occ], tr);
                         if (!pass)
                         {
                             int bestPegD = 15, bestPowD = 15;
                             for (int i = 0; i < totalTiles; i++)
                             {
                                 if (tileSlot[i] < 0) continue;
-                                if (_allTiles[i].PegCount > 0 &&
-                                    (DoesGearMatchTuneIntervalsAnyPhase(_allTiles[i], 1.635f, tr) ||
-                                     DoesGearMatchTuneIntervalsAnyPhase(_allTiles[i], -1.635f, tr)))
+                                if (allTiles[i].PegCount > 0 &&
+                                    (DoesGearMatchTuneIntervalsAnyPhase(allTiles[i], 1.635f, tr) ||
+                                     DoesGearMatchTuneIntervalsAnyPhase(allTiles[i], -1.635f, tr)))
                                     bestPegD = Mathf.Min(bestPegD, slotDist[tileSlot[i], tr.PowerSourceSlot]);
                                 if (Mathf.Abs(angularSpeed[i]) > 0.01f)
                                     bestPowD = Mathf.Min(bestPowD, slotDist[tileSlot[i], tr.PowerSourceSlot]);
@@ -1798,14 +1847,14 @@ namespace CogVR.Simulation
             List<int>[] goalClassSlots = null;
             sbyte[] verifiedGoalBoard = null;
             var candidateSeeds = new List<List<int>>();
-            if (CurrentPuzzle.ScrambleMoves != null && CurrentPuzzle.ScrambleMoves.Count == CurrentPuzzle.Tiles.Count)
-                candidateSeeds.Add(CurrentPuzzle.ScrambleMoves);
-            if (CurrentPuzzle.ScrambleTime != null && CurrentPuzzle.ScrambleTime.Count == CurrentPuzzle.Tiles.Count)
-                candidateSeeds.Add(CurrentPuzzle.ScrambleTime);
-            if (CurrentPuzzle.Scramble != null && CurrentPuzzle.Scramble.Count == CurrentPuzzle.Tiles.Count)
+            if (puzzle.ScrambleMoves != null && puzzle.ScrambleMoves.Count == puzzle.Tiles.Count)
+                candidateSeeds.Add(puzzle.ScrambleMoves);
+            if (puzzle.ScrambleTime != null && puzzle.ScrambleTime.Count == puzzle.Tiles.Count)
+                candidateSeeds.Add(puzzle.ScrambleTime);
+            if (puzzle.Scramble != null && puzzle.Scramble.Count == puzzle.Tiles.Count)
             {
-                var posList = new List<int>(CurrentPuzzle.Tiles.Count);
-                foreach (var td in CurrentPuzzle.Tiles) posList.Add(td.Position);
+                var posList = new List<int>(puzzle.Tiles.Count);
+                foreach (var td in puzzle.Tiles) posList.Add(td.Position);
                 candidateSeeds.Add(posList);
             }
 
@@ -1929,7 +1978,7 @@ namespace CogVR.Simulation
             if (verifiedGoalBoard != null)
             {
                 EvaluateBoard(verifiedGoalBoard, out _, out _);
-                bool hasZeroSpeedFc = CurrentPuzzle.FinishConditions.Exists(fc =>
+                bool hasZeroSpeedFc = puzzle.FinishConditions.Exists(fc =>
                     fc.Type.Equals("speed", StringComparison.OrdinalIgnoreCase) &&
                     (fc.Comparison ?? "").StartsWith("less", StringComparison.OrdinalIgnoreCase) &&
                     fc.TargetValue >= 0f);
@@ -1948,8 +1997,8 @@ namespace CogVR.Simulation
                     {
                         int allIdx = movableToAllIdx[gTid];
                         if (tilePowered[allIdx] || Mathf.Abs(angularSpeed[allIdx]) > 0.01f ||
-                            targetedTiles.Contains(allIdx) || _allTiles[allIdx].PegCount > 0 ||
-                            _allTiles[allIdx].HasChime || !string.IsNullOrEmpty(_allTiles[allIdx].Data?.Name))
+                            targetedTiles.Contains(allIdx) || allTiles[allIdx].PegCount > 0 ||
+                            allTiles[allIdx].HasChime || !string.IsNullOrEmpty(allTiles[allIdx].Data?.Name))
                             isEssentialSlot[c] = true;
                     }
                 }
@@ -2593,6 +2642,8 @@ namespace CogVR.Simulation
         {
             if (CurrentPuzzle == null || IsSolved || tile == null || !tile.IsMovable)
                 return false;
+            if (_searchRunning)
+                return false;   // the solver is thinking: the board stays as it copied it
 
             if (preferredDirection.HasValue && TryPushLine(tile.CurrentSlot, preferredDirection.Value))
                 return true;
@@ -2611,8 +2662,9 @@ namespace CogVR.Simulation
         {
             var chain = new List<int>();
             int cursor = startSlot;
+            int slotCount = CurrentPuzzle.BoardSlots.Count;
 
-            while (cursor >= 0 && cursor < CurrentPuzzle.BoardSlots.Count)
+            while (cursor >= 0 && cursor < slotCount)
             {
                 var slot = CurrentPuzzle.BoardSlots[cursor];
                 if (!CanSlideInDirection(slot, dir))
@@ -2620,6 +2672,11 @@ namespace CogVR.Simulation
 
                 int next = GetNeighbor(slot, dir);
                 if (next < 0)
+                    return false;
+
+                // A wrapped row/ring (cubes, cylinders) that is completely full of movable tiles never reaches an
+                // empty slot: stop once the walk comes back round or has visited every slot.
+                if (next == startSlot || chain.Count >= slotCount)
                     return false;
 
                 chain.Add(cursor);
