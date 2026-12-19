@@ -41,8 +41,22 @@ namespace CogVR.CogsData
         private readonly Dictionary<string, Material> _runtimePrefabMaterials = new Dictionary<string, Material>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Material> _materialCache = new Dictionary<string, Material>(StringComparer.OrdinalIgnoreCase);
 
+        public RuntimeUiSceneCatalog RuntimeUiScene { get; private set; }
+
+        /// <summary>Menu animation definitions (assetLibrary.txt from the player's Cogs_Data), or null.</summary>
+        public string UiAnimationText { get; private set; }
+
+        /// <summary>Glyph rectangles for the award-symbol font (fontSymbols24.txt), or null.</summary>
+        public string SymbolFontMetricsText { get; private set; }
+
+        private Dictionary<string, string> _stringTable;
         public bool HasImportedAssets => _importedMeshes.Count > 0 && _importedTextures.Count > 0;
         public event Action OnAssetsLoaded;
+
+        public void RegisterRuntimeUiScene(RuntimeUiSceneCatalog scene)
+        {
+            RuntimeUiScene = scene;
+        }
 
         public void RegisterRuntimeTexture(string name, Texture2D tex)
         {
@@ -60,6 +74,12 @@ namespace CogVR.CogsData
         {
             if (!string.IsNullOrEmpty(name) && clip != null)
                 _importedAudio[name] = clip;
+        }
+
+        /// <summary>Imported prefab summary (mesh, textures, material values) by prefab name, or null.</summary>
+        public RuntimePrefabInfo FindPrefabInfo(string name)
+        {
+            return !string.IsNullOrEmpty(name) && _runtimePrefabs.TryGetValue(name, out var info) ? info : null;
         }
 
         public void RegisterRuntimePrefabInfo(RuntimePrefabInfo info)
@@ -238,7 +258,7 @@ namespace CogVR.CogsData
             if (bump != null && mat.HasProperty("_BumpMap"))
             {
                 mat.SetTexture("_BumpMap", bump);
-                if (mat.HasProperty("_BumpScale")) mat.SetFloat("_BumpScale", 1.0f);
+                if (mat.HasProperty("_BumpScale")) mat.SetFloat("_BumpScale", info.BumpScale);
                 mat.EnableKeyword("_NORMALMAP");
             }
 
@@ -580,6 +600,51 @@ namespace CogVR.CogsData
             return outTex;
         }
 
+        /// <summary>
+        /// Looks up an entry of stringLibrary.txt by its exact key (e.g. "strBack").
+        /// The file is a list of keys, each followed by a quoted (possibly multi-line) string.
+        /// </summary>
+        public string GetLibraryString(string key)
+        {
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(_stringLibraryText))
+                return null;
+            if (_stringTable == null)
+                _stringTable = ParseStringLibrary(_stringLibraryText);
+            return _stringTable.TryGetValue(key, out string s) ? s : null;
+        }
+
+        private static Dictionary<string, string> ParseStringLibrary(string text)
+        {
+            var table = new Dictionary<string, string>(StringComparer.Ordinal);
+            string lastToken = null;
+            int i = 0;
+            int n = text.Length;
+            while (i < n)
+            {
+                char c = text[i];
+                if (c == '"')
+                {
+                    int end = text.IndexOf('"', i + 1);
+                    if (end < 0) break;
+                    if (!string.IsNullOrEmpty(lastToken) && !table.ContainsKey(lastToken))
+                        table[lastToken] = text.Substring(i + 1, end - i - 1).Replace("\r\n", "\n").Replace('\r', '\n');
+                    lastToken = null;
+                    i = end + 1;
+                }
+                else if (char.IsWhiteSpace(c))
+                {
+                    i++;
+                }
+                else
+                {
+                    int start = i;
+                    while (i < n && !char.IsWhiteSpace(text[i]) && text[i] != '"') i++;
+                    lastToken = text.Substring(start, i - start);
+                }
+            }
+            return table;
+        }
+
         private static string ExtractLibraryString(string libText, string key)
         {
             int idx = libText.IndexOf(key, StringComparison.OrdinalIgnoreCase);
@@ -659,6 +724,9 @@ namespace CogVR.CogsData
             yield return ReadRelativeText("loc/english/levelInfo.txt", text => levelInfoText = text);
             yield return ReadRelativeText("loc/english/stringLibrary.txt", text => _stringLibraryText = text);
             yield return ReadRelativeText("loc/english/font18.txt", text => _font18MetricsText = text);
+            yield return ReadRelativeText("ui/assetLibrary.txt", text => UiAnimationText = text);
+            yield return ReadRelativeText("ui/fontSymbols24.txt", text => SymbolFontMetricsText = text);
+            _stringTable = null;
 
             if (!string.IsNullOrEmpty(levelInfoText))
             {
@@ -811,7 +879,9 @@ namespace CogVR.CogsData
                 bool sameAsAlbedo = !string.IsNullOrEmpty(bumpTexName) &&
                                     string.Equals(bumpTexName, baseTexName, StringComparison.OrdinalIgnoreCase);
                 Texture2D bump = sameAsAlbedo ? null : FindImportedTexture(bumpTexName);
-                if (bump != null && customMat.HasProperty("_BumpMap"))
+                // The puzzle's own BUMPINESS, when it gives one, is the original strength.
+                if (matDef != null && matDef.Bumpiness >= 0f) bumpScale = matDef.Bumpiness;
+                if (bump != null && customMat.HasProperty("_BumpMap") && bumpScale > 0f)
                 {
                     customMat.SetTexture("_BumpMap", bump);
                     if (customMat.HasProperty("_BumpScale")) customMat.SetFloat("_BumpScale", bumpScale);

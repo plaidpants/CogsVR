@@ -32,6 +32,11 @@ namespace CogVR.VR
         private TMP_Text _playTuneBtnLabel;
         private TMP_Text _resetBtnLabel;
         private bool _waitingForCogsData;
+        private CogsMechanicalUiRig _mechanicalUiRig;
+        private CogsMenuController _menu;
+
+        private bool MenuActive => _menu != null && _menu.IsRunning;
+        public int CurrentLevelIndex => _currentLevelIndex;
 
         private static readonly Color DefaultButtonColor = new Color(0.55f, 0.38f, 0.18f, 1f);
         private static readonly Color StopButtonColor = new Color(0.72f, 0.24f, 0.18f, 1f);
@@ -91,7 +96,15 @@ namespace CogVR.VR
             {
                 if (assetLibrary.Levels.Count > 0)
                 {
-                    LoadLevel(0);
+                    InitMechanicalUiRig();
+                    if (_mechanicalUiRig != null && _mechanicalUiRig.IsBuilt)
+                    {
+                        ShowMainMenu();
+                    }
+                    else
+                    {
+                        LoadLevel(0);
+                    }
                 }
                 else
                 {
@@ -101,6 +114,77 @@ namespace CogVR.VR
                     if (_resetBtnLabel != null) _resetBtnLabel.text = "Retry";
                 }
             });
+        }
+
+        private void InitMechanicalUiRig()
+        {
+            if (_mechanicalUiRig == null)
+                _mechanicalUiRig = FindObjectOfType<CogsMechanicalUiRig>();
+            if (_mechanicalUiRig == null)
+            {
+                var rigGo = new GameObject("CogsMechanicalUiRig");
+                _mechanicalUiRig = rigGo.AddComponent<CogsMechanicalUiRig>();
+            }
+            if (_mechanicalUiRig.BuildFromLibrary(assetLibrary) && _menu == null)
+            {
+                _menu = _mechanicalUiRig.gameObject.AddComponent<CogsMenuController>();
+                if (!_menu.Init(_mechanicalUiRig, assetLibrary, this, puzzleBoard))
+                {
+                    Destroy(_menu);
+                    _menu = null;
+                }
+            }
+        }
+
+        public void ShowMainMenu()
+        {
+            if (puzzleBoard != null)
+            {
+                puzzleBoard.StopAutoSolver();
+                puzzleBoard.StopTargetTuneSample();
+                puzzleBoard.gameObject.SetActive(false);
+            }
+            if (MenuActive)
+                _menu.StartMenu();
+            if (titleText != null) titleText.text = "Cogs VR";
+            if (statusText != null) statusText.text = "Choose a mode on the Cogs machine to start.";
+        }
+
+        // ---- called by CogsMenuController
+
+        /// <summary>Shows the board and loads a level (menu "Play").</summary>
+        public void BeginLevel(int levelIndex)
+        {
+            if (puzzleBoard != null && !puzzleBoard.gameObject.activeSelf)
+                puzzleBoard.gameObject.SetActive(true);
+            LoadLevel(levelIndex);
+        }
+
+        /// <summary>Reloads the current level from the start (menu "Retry").</summary>
+        public void RetryLevel()
+        {
+            BeginLevel(_currentLevelIndex);
+        }
+
+        /// <summary>Stops the solver and tune and hides the board (menu "Quit level", or after a result).</summary>
+        public void AbortLevel()
+        {
+            if (puzzleBoard == null) return;
+            if (puzzleBoard.gameObject.activeSelf)
+            {
+                puzzleBoard.StopAutoSolver();
+                puzzleBoard.StopTargetTuneSample();
+            }
+            puzzleBoard.gameObject.SetActive(false);
+        }
+
+        /// <summary>Pause hides the board, which also stops its clock; unpause brings it back as it was.</summary>
+        public void SetBoardPaused(bool paused)
+        {
+            if (puzzleBoard == null) return;
+            if (paused && puzzleBoard.gameObject.activeSelf)
+                puzzleBoard.StopTargetTuneSample();
+            puzzleBoard.gameObject.SetActive(!paused);
         }
 
         private void EnsureHudButtons()
@@ -199,6 +283,9 @@ namespace CogVR.VR
             if (assetLibrary == null || assetLibrary.Levels.Count == 0)
                 return;
 
+            if (puzzleBoard != null && !puzzleBoard.gameObject.activeSelf)
+                puzzleBoard.gameObject.SetActive(true);
+
             _currentLevelIndex = Mathf.Clamp(index, 0, assetLibrary.Levels.Count - 1);
             int gen = ++_loadGeneration;
             _lastShownMoves = -1;
@@ -220,6 +307,7 @@ namespace CogVR.VR
                     if (_playTuneBtnGo != null)
                         _playTuneBtnGo.SetActive(puzzleBoard.HasTargetTune);
                     if (boxManipulator != null) boxManipulator.ResetPoseToDistance(1.0f);
+                    if (MenuActive) _menu.OnLevelBuilt();
                 }
             }));
         }
@@ -320,6 +408,12 @@ namespace CogVR.VR
 
         private void HandlePuzzleSolved()
         {
+            // The menu reads the previous bests for its debrief, so it hears about the solve
+            // before the new results are saved below.
+            bool menu = MenuActive;
+            if (menu && puzzleBoard != null)
+                _menu.NotifySolved(_currentLevelIndex, puzzleBoard.MoveCount, puzzleBoard.ElapsedTime, puzzleBoard.WasSolverUsed);
+
             if (puzzleBoard != null && puzzleBoard.WasSolverUsed)
             {
                 if (statusText != null)
@@ -351,6 +445,10 @@ namespace CogVR.VR
                     awardClipName = "awardChimeBronze";
                 }
 
+                // Challenge runs keep their own records (CogsProgress); only Inventor mode sets these.
+                if (menu && _menu.Mode != CogsGameMode.Basic)
+                    return;
+
                 // Persist legitimate player high scores per level
                 string movesKey = $"CogVR_BestMoves_{entry.Id}";
                 string timeKey = $"CogVR_BestTime_{entry.Id}";
@@ -371,7 +469,8 @@ namespace CogVR.VR
                     RefreshHudTargets(entry);
                 }
 
-                var clip = assetLibrary.ResolveAudio(awardClipName);
+                // With the mechanical menu the debrief plays its own award chimes.
+                var clip = menu ? null : assetLibrary.ResolveAudio(awardClipName);
                 if (clip != null && _uiAudioSource != null) _uiAudioSource.PlayOneShot(clip, 0.8f);
             }
 

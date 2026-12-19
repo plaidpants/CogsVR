@@ -47,6 +47,44 @@ namespace CogVR.Simulation
         public event Action<bool> OnAutoSolveStateChanged;
         public event Action<bool> OnTuneSampleStateChanged;
 
+        /// <summary>Raised with the chime's sound id each time a chime rings (play or preview).</summary>
+        public event Action<int> OnChimeStruck;
+
+        /// <summary>Music for play, chosen by the menu (e.g. "ambient1", or "TimeMode" for time challenges).</summary>
+        public static string PreferredMusic;
+
+        /// <summary>Which starting layout the next board uses: the normal one or a challenge's.</summary>
+        public enum ScrambleKind { Normal, Time, Moves }
+        public static ScrambleKind ScrambleChoice = ScrambleKind.Normal;
+
+        /// <summary>While true (e.g. the headset's system menu is open) the puzzle clock doesn't run.</summary>
+        public static bool ClockPaused;
+
+        /// <summary>Set by the menu while the puzzle is behind the iris (starting, paused): no clock, no moves.</summary>
+        public static bool ClockHeld;
+
+        /// <summary>How many chimes the tune uses (the HUD shows one indicator tab for each, up to 6).</summary>
+        public int TuneChimeCount
+        {
+            get
+            {
+                // Like the original: the highest SOUNDID among the chimes named by the "tune"
+                // finish conditions, plus one. Read from the puzzle data, where the condition's
+                // tile number indexes the puzzle's own tile list.
+                if (CurrentPuzzle == null) return 0;
+                int max = -1;
+                foreach (var fc in CurrentPuzzle.FinishConditions)
+                {
+                    if (!fc.Type.Equals("tune", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fc.Tile < 0 || fc.Tile >= CurrentPuzzle.Tiles.Count) continue;
+                    foreach (var g in CurrentPuzzle.Tiles[fc.Tile].Gadgets)
+                        if (g.Type != null && g.Type.Equals("chime", StringComparison.OrdinalIgnoreCase))
+                            max = Mathf.Max(max, g.GetInt("SOUNDID", 0));
+                }
+                return Mathf.Clamp(max + 1, 0, 6);
+            }
+        }
+
         private readonly Dictionary<int, TileInstance> _slotOccupants = new Dictionary<int, TileInstance>();
         private readonly Dictionary<int, int> _slotParity = new Dictionary<int, int>();
         private readonly List<TileInstance> _allTiles = new List<TileInstance>();
@@ -59,6 +97,10 @@ namespace CogVR.Simulation
         private AudioSource _uiAudioSource;
         private AudioSource _gearLoopSource;
         private AudioSource _musicSource;
+        private const float MusicBaseVolume = 0.22f;
+
+        /// <summary>Music level from the Options menu (CogsMenuController), applied every frame.</summary>
+        public static float MusicVolumeScale = 1f;
         private AudioClip[] _steamLoopClips;
         private AudioClip _fireLoopClip;
         private AudioClip[] _slideClips;
@@ -119,7 +161,7 @@ namespace CogVR.Simulation
             _musicSource = gameObject.AddComponent<AudioSource>();
             _musicSource.loop = true;
             _musicSource.spatialBlend = 0f;
-            _musicSource.volume = 0.22f;
+            _musicSource.volume = MusicBaseVolume;
 
             var gearLoopGo = new GameObject("GearLoopAudio");
             gearLoopGo.transform.SetParent(transform, false);
@@ -203,9 +245,12 @@ namespace CogVR.Simulation
 
         private void Update()
         {
+            if (_musicSource != null)
+                _musicSource.volume = Mathf.Clamp01(MusicBaseVolume * MusicVolumeScale);
+
             if (CurrentPuzzle != null && !IsSolved)
             {
-                ElapsedTime += Time.deltaTime;
+                if (!ClockPaused && !ClockHeld) ElapsedTime += Time.deltaTime;
                 UpdateHammerStrikes();
                 CheckFinishConditions(_lastLeakCount);
             }
@@ -230,6 +275,7 @@ namespace CogVR.Simulation
                 // Wait until all pressurized balloons finish inflating (plus brief settle) before floating away
                 if (_solvedElapsed >= 0.90f && AreAllBalloonsInflated())
                 {
+                    if (_balloonsReadyAt < 0f) _balloonsReadyAt = _solvedElapsed;
                     float floatRamp = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((_solvedElapsed - 0.90f) / 1.0f));
                     transform.position += Vector3.up * (Time.deltaTime * 0.22f * floatRamp);
                     if (_hasPropeller)
@@ -321,6 +367,7 @@ namespace CogVR.Simulation
             ElapsedTime = 0f;
             IsSolved = false;
             WasSolverUsed = false;
+            _balloonsReadyAt = -1f;
             _hasPropeller = false;
             _hasBalloon = false;
             _hasSpinner = false;
@@ -346,11 +393,17 @@ namespace CogVR.Simulation
 
             if (puzzle == null) return;
 
-            bool useScramble = puzzle.Scramble != null && puzzle.Scramble.Count == puzzle.Tiles.Count;
+            // The challenges have their own starting layouts; fall back to the normal one.
+            List<int> scramble = puzzle.Scramble;
+            if (ScrambleChoice == ScrambleKind.Time && puzzle.ScrambleTime != null && puzzle.ScrambleTime.Count == puzzle.Tiles.Count)
+                scramble = puzzle.ScrambleTime;
+            else if (ScrambleChoice == ScrambleKind.Moves && puzzle.ScrambleMoves != null && puzzle.ScrambleMoves.Count == puzzle.Tiles.Count)
+                scramble = puzzle.ScrambleMoves;
+            bool useScramble = scramble != null && scramble.Count == puzzle.Tiles.Count;
             for (int idx = 0; idx < puzzle.Tiles.Count; idx++)
             {
                 var tileData = puzzle.Tiles[idx];
-                int slotPos = useScramble ? puzzle.Scramble[idx] : tileData.Position;
+                int slotPos = useScramble ? scramble[idx] : tileData.Position;
                 bool isBoundary = slotPos < 0;
                 bool isEngineOrFixed = isBoundary || !HasMovableSlot(puzzle, slotPos);
 
@@ -406,11 +459,45 @@ namespace CogVR.Simulation
                 return;
             }
             AudioClip bgm = (_puzzleBuildIndex % 2 == 0) ? _ambient0Clip : _ambient1Clip;
+            if (!string.IsNullOrEmpty(PreferredMusic) && CogsAssetLibrary.Instance != null)
+                bgm = CogsAssetLibrary.Instance.ResolveAudio(PreferredMusic) ?? bgm;
             if (bgm == null) bgm = _ambient0Clip ?? _ambient1Clip;
             if (bgm != null && (_musicSource.clip != bgm || !_musicSource.isPlaying))
             {
                 _musicSource.clip = bgm;
                 _musicSource.Play();
+            }
+        }
+
+        private float _balloonsReadyAt = -1f;
+
+        /// <summary>
+        /// True once the machine's finishing show has had time to play: the jack-in-the-box
+        /// popping, balloons inflating and floating off, the rocket lifting off, the propeller or
+        /// spinner taking off. Plain machines get a short moment. Capped so it never hangs.
+        /// </summary>
+        public bool IsSolveShowFinished
+        {
+            get
+            {
+                if (!IsSolved) return false;
+                float t = _solvedElapsed;
+                if (t >= 9f) return true;
+                float need = 1.2f;
+                if (_jackTransform != null)
+                {
+                    float popDelay = _jackPopClip != null ? Mathf.Max(0f, _jackPopClip.length - 0.65f) : 0f;
+                    need = Mathf.Max(need, popDelay + 0.4f + 1.2f);
+                }
+                if (_hasRocket) need = Mathf.Max(need, 4.5f);
+                if (_hasBalloon)
+                {
+                    if (_balloonsReadyAt < 0f) return false;          // still inflating
+                    need = Mathf.Max(need, _balloonsReadyAt + 3.0f);  // then float away for a while
+                }
+                else if (_hasPropeller) need = Mathf.Max(need, 3.5f);
+                if (_hasSpinner) need = Mathf.Max(need, 2.5f);
+                return t >= need;
             }
         }
 
@@ -940,6 +1027,7 @@ namespace CogVR.Simulation
                 AudioClip clip = ResolveChimeClip(notes[idx].soundId);
                 if (clip != null && _uiAudioSource != null)
                     _uiAudioSource.PlayOneShot(clip, 0.95f);
+                OnChimeStruck?.Invoke(notes[idx].soundId);
                 idx++;
             }
 
@@ -2642,6 +2730,8 @@ namespace CogVR.Simulation
         {
             if (CurrentPuzzle == null || IsSolved || tile == null || !tile.IsMovable)
                 return false;
+            if (ClockHeld)
+                return false;   // the puzzle is behind the iris
             if (_searchRunning)
                 return false;   // the solver is thinking: the board stays as it copied it
 
@@ -3120,6 +3210,7 @@ namespace CogVR.Simulation
                             _bellStrikeTimes[bellTile] = Time.time;
                             AudioClip clip = ResolveChimeClip(bellTile.ChimeSoundId);
                             Play3DOneShotAt(clip, bellTile.transform.position);
+                            OnChimeStruck?.Invoke(bellTile.ChimeSoundId);
                         }, gearTile.CurrentAngularSpeed);
                     }
                 }

@@ -32,12 +32,41 @@ namespace CogVR.CogsData
         public float ColorA = 1f;
         public float Metallic = 0f;
         public float Smoothness = 0.5f;
+        public float BumpScale = 1f;   // normal map strength from the original material
     }
 
     [Serializable]
     public class RuntimePrefabCatalog
     {
         public List<RuntimePrefabInfo> Prefabs = new List<RuntimePrefabInfo>();
+    }
+
+    [Serializable]
+    public class RuntimeUiSceneNode
+    {
+        public string Name;
+        public int ParentIdx = -1;
+        public bool IsActive = true;
+        public float PosX, PosY, PosZ;
+        public float RotX, RotY, RotZ, RotW = 1f;
+        public float ScaleX = 1f, ScaleY = 1f, ScaleZ = 1f;
+        public string MeshName;
+        public string ColliderMeshName;   // MeshCollider mesh on clickable UI parts (buttons, dials)
+        public string BaseTexName;
+        public string BumpTexName;
+        public float TexScaleX = 1f, TexScaleY = 1f, TexOffsetX, TexOffsetY;   // base map tiling (UI atlases use y = -1)
+        public float SmoothnessChannel;   // 0 = metallic alpha, 1 = albedo alpha
+        public float Surface;             // 0 = opaque, 1 = transparent (e.g. the parchment scroll)
+        public float BumpScale = 1f;      // normal map strength (the menu metal uses 0.1-0.5)
+        public float ColorR = 1f, ColorG = 1f, ColorB = 1f, ColorA = 1f;
+        public float Metallic;
+        public float Smoothness = 0.5f;
+    }
+
+    [Serializable]
+    public class RuntimeUiSceneCatalog
+    {
+        public List<RuntimeUiSceneNode> Nodes = new List<RuntimeUiSceneNode>();
     }
 
     /// <summary>
@@ -48,7 +77,7 @@ namespace CogVR.CogsData
     /// </summary>
     public static class CogsRuntimeImporter
     {
-        private const string CacheVersion = "v3";
+        private const string CacheVersion = "v12";
 
         public static string PersistentDataRoot => Path.Combine(Application.persistentDataPath, "CogsData");
         public static string CacheRoot => Path.Combine(Application.persistentDataPath, "CogsCache");
@@ -205,6 +234,7 @@ namespace CogVR.CogsData
             // Run the entire CPU/IO extraction on a background thread so Quest VR head tracking never locks up
             string bgStatus = "Importing Cogs puzzles & text...";
             RuntimePrefabCatalog catalog = null;
+            RuntimeUiSceneCatalog uiSceneCatalog = null;
             string bgError = null;
 
             var extractTask = Task.Run(() =>
@@ -229,6 +259,7 @@ namespace CogVR.CogsData
                     var seenAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     var texNameMap = new Dictionary<long, string>();
                     var meshNameMap = new Dictionary<long, string>();
+                    var sharedMeshNameMap = new Dictionary<long, string>();
                     var pngWriter = new ImageWriter();
 
                     string[] assetFiles = { "sharedassets0.assets", "resources.assets" };
@@ -257,11 +288,17 @@ namespace CogVR.CogsData
                         // 3. Meshes
                         var meshNameLookup = BuildMeshNameMap(am, afileInst);
                         var meshInfos = afileInst.file.GetAssetsOfType(AssetClassID.Mesh);
+                        bool isShared = fileName.Equals("sharedassets0.assets", StringComparison.OrdinalIgnoreCase);
                         for (int i = 0; i < meshInfos.Count; i++)
                         {
                             bgStatus = $"Importing 3D meshes ({meshCount})...";
-                            if (ExtractSingleMesh(am, afileInst, meshInfos[i], meshNameLookup, meshOut, seenMesh, meshNameMap))
+                            if (ExtractSingleMesh(am, afileInst, meshInfos[i], meshNameLookup, meshOut, seenMesh, isShared ? sharedMeshNameMap : meshNameMap))
                                 meshCount++;
+                        }
+                        if (isShared)
+                        {
+                            foreach (var kv in sharedMeshNameMap)
+                                meshNameMap[kv.Key] = kv.Value;
                         }
 
                         // 4. Audio
@@ -277,7 +314,7 @@ namespace CogVR.CogsData
                         if (fileName.Equals("resources.assets", StringComparison.OrdinalIgnoreCase))
                         {
                             bgStatus = "Extracting level catalog & fonts...";
-                            ExtractEnglishLocFromTextAssets(am, afileInst, Path.Combine(locOut, "english"));
+                            ExtractEnglishLocFromTextAssets(am, afileInst, Path.Combine(locOut, "english"), Path.Combine(persistentRoot, "ui"));
                         }
                     }
 
@@ -289,12 +326,32 @@ namespace CogVR.CogsData
                     {
                         var sharedInst = am.LoadAssetsFile(sharedPath, true);
                         am.LoadClassDatabaseFromPackage(sharedInst.file.Metadata.UnityVersion);
-                        ExtractPrefabCatalog(am, sharedInst, meshNameMap, texNameMap, builtCatalog);
+                        ExtractPrefabCatalog(am, sharedInst, sharedMeshNameMap, texNameMap, builtCatalog);
+                    }
+
+                    // 6. Original level0 mechanical UI scene hierarchy (menus, iris, HUD stand, debrief)
+                    bgStatus = "Extracting mechanical UI scene...";
+                    string level0Path = Path.Combine(cogsDataDir, "level0");
+                    var builtUiScene = new RuntimeUiSceneCatalog();
+                    if (File.Exists(level0Path))
+                    {
+                        var level0Inst = am.LoadAssetsFile(level0Path, true);
+                        am.LoadClassDatabaseFromPackage(level0Inst.file.Metadata.UnityVersion);
+                        ExtractLevel0UiScene(am, level0Inst, sharedMeshNameMap, builtUiScene);
                     }
 
                     am.UnloadAll();
                     catalog = builtCatalog;
-                    Debug.Log($"[CogVR] On-device import complete: {puzzleCount} puzzles, {texCount} textures, {meshCount} meshes, {audioCount} audio, {builtCatalog.Prefabs.Count} prefabs.");
+                    uiSceneCatalog = builtUiScene;
+                    Debug.Log($"[CogVR] On-device import complete: {puzzleCount} puzzles, {texCount} textures, {meshCount} meshes, {audioCount} audio, {builtCatalog.Prefabs.Count} prefabs, {builtUiScene.Nodes.Count} UI scene nodes.");
+                }
+                catch (System.Threading.ThreadAbortException)
+                {
+                    // The Editor reloaded scripts (a code change) while the import was running in
+                    // Play mode. Nothing is broken: the cache marker is only written on success,
+                    // so the import simply runs again next time.
+                    bgError = "interrupted by a script reload";
+                    Debug.LogWarning("[CogVR] Import interrupted by a script reload; it will run again next time you enter Play mode.");
                 }
                 catch (Exception ex)
                 {
@@ -322,6 +379,8 @@ namespace CogVR.CogsData
             }
 
             File.WriteAllText(Path.Combine(cacheRoot, "prefabs.json"), JsonUtility.ToJson(catalog, true), Encoding.UTF8);
+            if (uiSceneCatalog != null && uiSceneCatalog.Nodes.Count > 0)
+                File.WriteAllText(Path.Combine(cacheRoot, "ui_scene.json"), JsonUtility.ToJson(uiSceneCatalog), Encoding.UTF8);
             File.WriteAllText(Path.Combine(cacheRoot, SourceStampFile), SourceStamp(cogsDataDir), Encoding.UTF8);
             File.WriteAllText(Path.Combine(cacheRoot, "cache_version.txt"), CacheVersion, Encoding.UTF8);
             onDone?.Invoke(true, null);
@@ -355,30 +414,37 @@ namespace CogVR.CogsData
                     byte[] bytes = File.ReadAllBytes(pngs[i]);
                     var tex = new Texture2D(2, 2, UnityEngine.TextureFormat.RGBA32, mipChain: true, linear: isNormal);
                     tex.name = name;
-#if !UNITY_ANDROID && !UNITY_IOS
-                    bool swizzle = isNormal;   // desktop normal maps are rewritten below, so they need their pixels once
-#else
-                    bool swizzle = false;
-#endif
+                    // Normal maps need their pixels once: the game's are stored packed (X in alpha, Y in
+                    // green, red all white), which neither the desktop nor the Quest decoder reads as-is.
+                    bool rewrite = isNormal;
                     // Nothing reads these pixels on the CPU later (the credits read the font through the GPU),
                     // so drop the CPU copy once uploaded: about half the texture memory on the Quest.
-                    if (tex.LoadImage(bytes, markNonReadable: !swizzle))
+                    if (tex.LoadImage(bytes, markNonReadable: !rewrite))
                     {
-#if !UNITY_ANDROID && !UNITY_IOS
-                        // Desktop URP expects DXT5nm (R=255, G=Y, B=255, A=X); Android/Quest uses standard RGB tangent-space.
-                        if (swizzle)
+                        if (rewrite)
                         {
                             Color32[] px = tex.GetPixels32();
+                            // Packed if red is (almost) always full: then X lives in alpha.
+                            int samples = 0, whiteRed = 0;
+                            for (int p = 0; p < px.Length; p += 97) { samples++; if (px[p].r >= 250) whiteRed++; }
+                            bool packed = samples > 0 && whiteRed >= samples * 0.98f;
                             for (int p = 0; p < px.Length; p++)
                             {
-                                byte nx = px[p].r;
+                                byte nx = packed ? px[p].a : px[p].r;
                                 byte ny = px[p].g;
+#if !UNITY_ANDROID && !UNITY_IOS
+                                // Desktop URP decodes DXT5nm style: X from alpha, Y from green.
                                 px[p] = new Color32(255, ny, 255, nx);
+#else
+                                // Android/Quest decodes plain RGB tangent-space normals.
+                                float x = nx / 127.5f - 1f, y = ny / 127.5f - 1f;
+                                float z = Mathf.Sqrt(Mathf.Max(0f, 1f - x * x - y * y));
+                                px[p] = new Color32(nx, ny, (byte)Mathf.RoundToInt((z * 0.5f + 0.5f) * 255f), 255);
+#endif
                             }
                             tex.SetPixels32(px);
                             tex.Apply(true, true);
                         }
-#endif
                         library.RegisterRuntimeTexture(name, tex);
                     }
                     else
@@ -407,7 +473,7 @@ namespace CogVR.CogsData
                 }
             }
 
-            // 3. Load Prefab Metadata
+            // 3. Load Prefab Metadata & Mechanical UI Scene
             if (File.Exists(prefabsJsonPath))
             {
                 onStatus?.Invoke("Loading prefab materials...");
@@ -418,6 +484,16 @@ namespace CogVR.CogsData
                     foreach (var p in catalog.Prefabs)
                         library.RegisterRuntimePrefabInfo(p);
                 }
+            }
+
+            string uiSceneJsonPath = Path.Combine(CacheRoot, "ui_scene.json");
+            if (File.Exists(uiSceneJsonPath))
+            {
+                onStatus?.Invoke("Loading mechanical UI scene...");
+                yield return null;
+                var uiScene = JsonUtility.FromJson<RuntimeUiSceneCatalog>(File.ReadAllText(uiSceneJsonPath));
+                if (uiScene != null && uiScene.Nodes != null && uiScene.Nodes.Count > 0)
+                    library.RegisterRuntimeUiScene(uiScene);
             }
 
             // 4. Load Audio Clips: several requests in flight at once (they decode off the main thread), and the
@@ -522,7 +598,10 @@ namespace CogVR.CogsData
                     }
                 }
 
-                // DecodeTextureRaw outputs top-to-bottom rows, matching PNG row order directly (100% off main thread)
+                // Rows are written as decoded (Unity's bottom-to-top order), so each texture loads
+                // upside down compared with the original. That stands in for the original materials'
+                // y = -1 tiling, which the puzzle meshes rely on; code that maps texels by hand
+                // (the menu rig, counters, scroll glyphs) converts with this in mind.
                 using (var fs = File.Open(Path.Combine(outDir, $"{name}.png"), FileMode.Create, FileAccess.Write))
                 {
                     pngWriter.WritePng(rgba, texFile.m_Width, texFile.m_Height, ColorComponents.RedGreenBlueAlpha, fs);
@@ -694,6 +773,185 @@ namespace CogVR.CogsData
             }
         }
 
+        private static void ExtractLevel0UiScene(
+            AssetsManager am,
+            AssetsFileInstance level0Inst,
+            Dictionary<long, string> sharedMeshNameMap,
+            RuntimeUiSceneCatalog outCatalog)
+        {
+            foreach (var tfInfo in level0Inst.file.GetAssetsOfType(AssetClassID.Transform))
+            {
+                try
+                {
+                    var tf = am.GetBaseField(level0Inst, tfInfo);
+                    if (tf["m_Father"]["m_PathID"].AsLong != 0)
+                        continue;
+
+                    var goExt = am.GetExtAsset(level0Inst, tf["m_GameObject"]);
+                    if (goExt.baseField == null) continue;
+
+                    if (string.Equals(goExt.baseField["m_Name"].AsString, "UI", StringComparison.OrdinalIgnoreCase))
+                    {
+                        WalkUiSceneRecursive(am, level0Inst, tf, goExt.baseField, -1, sharedMeshNameMap, outCatalog);
+                        break;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void WalkUiSceneRecursive(
+            AssetsManager am,
+            AssetsFileInstance inst,
+            AssetTypeValueField tfField,
+            AssetTypeValueField goField,
+            int parentIdx,
+            Dictionary<long, string> sharedMeshNameMap,
+            RuntimeUiSceneCatalog outCatalog)
+        {
+            var lp = tfField["m_LocalPosition"];
+            var lr = tfField["m_LocalRotation"];
+            var ls = tfField["m_LocalScale"];
+
+            var node = new RuntimeUiSceneNode
+            {
+                Name = goField["m_Name"].AsString,
+                ParentIdx = parentIdx,
+                IsActive = goField["m_IsActive"].AsBool,
+                PosX = lp["x"].AsFloat,
+                PosY = lp["y"].AsFloat,
+                PosZ = lp["z"].AsFloat,
+                RotX = lr["x"].AsFloat,
+                RotY = lr["y"].AsFloat,
+                RotZ = lr["z"].AsFloat,
+                RotW = lr["w"].AsFloat,
+                ScaleX = ls["x"].AsFloat,
+                ScaleY = ls["y"].AsFloat,
+                ScaleZ = ls["z"].AsFloat
+            };
+
+            // UI text objects are RectTransforms: their x/y live in the anchored position
+            // (anchors are centred on a non-rect parent, so it is the local x/y).
+            var anchored = tfField["m_AnchoredPosition"];
+            if (anchored != null && !anchored.IsDummy)
+            {
+                node.PosX = anchored["x"].AsFloat;
+                node.PosY = anchored["y"].AsFloat;
+            }
+
+            foreach (var compPtr in goField["m_Component"]["Array"].Children)
+            {
+                try
+                {
+                    var compExt = am.GetExtAsset(inst, compPtr["component"]);
+                    if (compExt.baseField == null) continue;
+
+                    if (compExt.info.TypeId == (int)AssetClassID.MeshFilter)
+                    {
+                        var mExt = am.GetExtAsset(inst, compExt.baseField["m_Mesh"]);
+                        if (mExt.info != null)
+                        {
+                            if (sharedMeshNameMap.TryGetValue(mExt.info.PathId, out string mapped))
+                            {
+                                node.MeshName = mapped;
+                            }
+                            else if (mExt.baseField != null)
+                            {
+                                string raw = mExt.baseField["m_Name"].AsString;
+                                node.MeshName = raw == "default" ? $"mesh_{mExt.info.PathId}" : Sanitize(raw);
+                            }
+                        }
+                    }
+                    else if (compExt.info.TypeId == (int)AssetClassID.MeshCollider)
+                    {
+                        var cExt = am.GetExtAsset(inst, compExt.baseField["m_Mesh"]);
+                        if (cExt.info != null)
+                        {
+                            if (sharedMeshNameMap.TryGetValue(cExt.info.PathId, out string mappedCol))
+                                node.ColliderMeshName = mappedCol;
+                            else if (cExt.baseField != null)
+                            {
+                                string raw = cExt.baseField["m_Name"].AsString;
+                                node.ColliderMeshName = raw == "default" ? $"mesh_{cExt.info.PathId}" : Sanitize(raw);
+                            }
+                        }
+                    }
+                    else if (compExt.info.TypeId == (int)AssetClassID.MeshRenderer)
+                    {
+                        var matArr = compExt.baseField["m_Materials"]["Array"].Children;
+                        if (matArr.Count > 0)
+                        {
+                            var matExt = am.GetExtAsset(inst, matArr[0]);
+                            if (matExt.baseField != null)
+                            {
+                                var saved = matExt.baseField["m_SavedProperties"];
+                                foreach (var te in saved["m_TexEnvs"]["Array"].Children)
+                                {
+                                    string prop = te["first"].AsString;
+                                    var texPtr = te["second"]["m_Texture"];
+                                    if (texPtr["m_PathID"].AsLong == 0) continue;
+                                    var texExt = am.GetExtAsset(matExt.file, texPtr);
+                                    if (texExt.baseField == null) continue;
+                                    string tName = Sanitize(texExt.baseField["m_Name"].AsString);
+                                    if (string.IsNullOrEmpty(tName)) continue;
+                                    if (prop == "_BaseMap" || prop == "_MainTex")
+                                    {
+                                        node.BaseTexName = tName;
+                                        var sc = te["second"]["m_Scale"];
+                                        var of = te["second"]["m_Offset"];
+                                        node.TexScaleX = sc["x"].AsFloat;
+                                        node.TexScaleY = sc["y"].AsFloat;
+                                        node.TexOffsetX = of["x"].AsFloat;
+                                        node.TexOffsetY = of["y"].AsFloat;
+                                    }
+                                    else if (prop == "_BumpMap")
+                                        node.BumpTexName = tName;
+                                }
+                                foreach (var fl in saved["m_Floats"]["Array"].Children)
+                                {
+                                    string prop = fl["first"].AsString;
+                                    if (prop == "_Metallic") node.Metallic = fl["second"].AsFloat;
+                                    else if (prop == "_Smoothness") node.Smoothness = fl["second"].AsFloat;
+                                    else if (prop == "_SmoothnessTextureChannel") node.SmoothnessChannel = fl["second"].AsFloat;
+                                    else if (prop == "_Surface") node.Surface = fl["second"].AsFloat;
+                                    else if (prop == "_BumpScale") node.BumpScale = fl["second"].AsFloat;
+                                }
+                                foreach (var cl in saved["m_Colors"]["Array"].Children)
+                                {
+                                    string prop = cl["first"].AsString;
+                                    if (prop == "_BaseColor" || prop == "_Color")
+                                    {
+                                        var c = cl["second"];
+                                        node.ColorR = c["r"].AsFloat;
+                                        node.ColorG = c["g"].AsFloat;
+                                        node.ColorB = c["b"].AsFloat;
+                                        node.ColorA = c["a"].AsFloat;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            int myIdx = outCatalog.Nodes.Count;
+            outCatalog.Nodes.Add(node);
+
+            foreach (var childPtr in tfField["m_Children"]["Array"].Children)
+            {
+                try
+                {
+                    var childTfExt = am.GetExtAsset(inst, childPtr);
+                    if (childTfExt.baseField == null) continue;
+                    var childGoExt = am.GetExtAsset(inst, childTfExt.baseField["m_GameObject"]);
+                    if (childGoExt.baseField == null) continue;
+                    WalkUiSceneRecursive(am, inst, childTfExt.baseField, childGoExt.baseField, myIdx, sharedMeshNameMap, outCatalog);
+                }
+                catch { }
+            }
+        }
+
         private static void ExtractPrefabCatalog(
             AssetsManager am,
             AssetsFileInstance afileInst,
@@ -796,6 +1054,7 @@ namespace CogVR.CogsData
                                 string prop = fl["first"].AsString;
                                 if (prop == "_Metallic") outInfo.Metallic = fl["second"].AsFloat;
                                 else if (prop == "_Smoothness") outInfo.Smoothness = fl["second"].AsFloat;
+                                else if (prop == "_BumpScale") outInfo.BumpScale = fl["second"].AsFloat;
                             }
                             var colors = saved["m_Colors"]["Array"].Children;
                             foreach (var cl in colors)
@@ -972,20 +1231,25 @@ namespace CogVR.CogsData
             }
         }
 
-        private static void ExtractEnglishLocFromTextAssets(AssetsManager am, AssetsFileInstance afileInst, string englishOutDir)
+        private static void ExtractEnglishLocFromTextAssets(AssetsManager am, AssetsFileInstance afileInst, string englishOutDir, string uiOutDir)
         {
             Directory.CreateDirectory(englishOutDir);
+            Directory.CreateDirectory(uiOutDir);
             string levelInfoDest = Path.Combine(englishOutDir, "levelInfo.txt");
             string stringLibDest = Path.Combine(englishOutDir, "stringLibrary.txt");
             string font18Dest = Path.Combine(englishOutDir, "font18.txt");
+            string uiAnimDest = Path.Combine(uiOutDir, "assetLibrary.txt");   // menu animations
+            string symbolsDest = Path.Combine(uiOutDir, "fontSymbols24.txt"); // award symbol glyphs
 
             bool wroteLevelInfo = File.Exists(levelInfoDest);
             bool wroteStringLib = File.Exists(stringLibDest);
             bool wroteFont18 = File.Exists(font18Dest);
+            bool wroteUiAnim = File.Exists(uiAnimDest);
+            bool wroteSymbols = File.Exists(symbolsDest);
 
             foreach (var info in afileInst.file.GetAssetsOfType(AssetClassID.TextAsset))
             {
-                if (wroteLevelInfo && wroteStringLib && wroteFont18)
+                if (wroteLevelInfo && wroteStringLib && wroteFont18 && wroteUiAnim && wroteSymbols)
                     break;
                 try
                 {
@@ -1007,6 +1271,24 @@ namespace CogVR.CogsData
                         {
                             File.WriteAllText(stringLibDest, text, Encoding.UTF8);
                             wroteStringLib = true;
+                        }
+                    }
+                    else if (!wroteUiAnim && string.Equals(name, "assetLibrary", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string text = bf["m_Script"].AsString;
+                        if (!string.IsNullOrEmpty(text) && text.IndexOf("ANIMATIONCOUNT", StringComparison.Ordinal) >= 0)
+                        {
+                            File.WriteAllText(uiAnimDest, text, Encoding.UTF8);
+                            wroteUiAnim = true;
+                        }
+                    }
+                    else if (!wroteSymbols && string.Equals(name, "fontSymbols24", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string text = bf["m_Script"].AsString;
+                        if (!string.IsNullOrEmpty(text))
+                        {
+                            File.WriteAllText(symbolsDest, text, Encoding.UTF8);
+                            wroteSymbols = true;
                         }
                     }
                     else if (!wroteFont18 && string.Equals(name, "font18", StringComparison.OrdinalIgnoreCase))

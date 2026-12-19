@@ -60,6 +60,7 @@ namespace CogVR.CogsData
         public string BumpTexId;
         public Color Diffuse = Color.white;
         public Color Ambient = new Color(0.1f, 0.1f, 0.1f, 1f);
+        public float Bumpiness = -1f;   // BUMPINESS (normal map strength); -1 = not given
     }
 
     [Serializable]

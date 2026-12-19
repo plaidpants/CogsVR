@@ -230,6 +230,13 @@ namespace CogVR.CogsData
                 if (block.TryGetValue("BUMPID", out string bump)) mat.BumpTexId = bump;
                 if (block.TryGetValue("DIFFUSE", out string diff))
                     mat.Diffuse = ParseColor(SplitTokens(diff), 0);
+                if (block.TryGetValue("BUMPINESS", out string bumpiness))
+                {
+                    var bt = SplitTokens(bumpiness);
+                    if (bt.Length > 0 && float.TryParse(bt[0], System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out float bv))
+                        mat.Bumpiness = bv;
+                }
                 outList.Add(mat);
             }
         }

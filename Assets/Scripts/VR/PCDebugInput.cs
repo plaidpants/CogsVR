@@ -21,6 +21,8 @@ namespace CogVR.VR
         [SerializeField] private float zoomSpeed = 0.08f;
 
         private Camera _cam;
+        private MechanicalUiButton _heldButton;
+        private MechanicalUiButton _hoverButton;
 
         private void Start()
         {
@@ -75,21 +77,58 @@ namespace CogVR.VR
             if (_cam == null) _cam = Camera.main;
             if (_cam == null || puzzleBoard == null) return;
 
-            // Left click: slide tile under cursor
+            // Hover: let the mechanical button under the cursor glow
+            {
+                Ray hoverRay = _cam.ScreenPointToRay(mouse.position.ReadValue());
+                MechanicalUiButton over = null;
+                if (Physics.Raycast(hoverRay, out RaycastHit hoverHit, 20f))
+                    over = hoverHit.collider.GetComponentInParent<MechanicalUiButton>();
+                if (over != _hoverButton)
+                {
+                    if (_hoverButton != null) _hoverButton.ExternallyHovered = false;
+                    _hoverButton = over;
+                    if (_hoverButton != null) _hoverButton.ExternallyHovered = true;
+                }
+            }
+
+            // Left click: press mechanical UI button or slide tile under cursor
             if (mouse.leftButton.wasPressedThisFrame)
             {
                 Vector2 pos = mouse.position.ReadValue();
                 Ray ray = _cam.ScreenPointToRay(pos);
                 if (Physics.Raycast(ray, out RaycastHit hit, 20f))
                 {
-                    var tile = hit.collider.GetComponentInParent<TileInstance>();
-                    if (tile != null)
-                        puzzleBoard.TrySlideTile(tile);
+                    var uiBtn = hit.collider.GetComponentInParent<MechanicalUiButton>();
+                    if (uiBtn != null)
+                    {
+                        _heldButton = uiBtn;
+                        uiBtn.ExternallyHeld = true;
+                        uiBtn.TriggerClick(hit.point);
+                    }
+                    else
+                    {
+                        var tile = hit.collider.GetComponentInParent<TileInstance>();
+                        if (tile != null)
+                            puzzleBoard.TrySlideTile(tile);
+                    }
                 }
             }
 
+            if (_heldButton != null && !mouse.leftButton.isPressed)
+            {
+                _heldButton.ExternallyHeld = false;
+                _heldButton.ExternalPointerRay = null;
+                _heldButton = null;
+            }
+            else if (_heldButton != null)
+            {
+                // Lets dials follow the mouse while dragged.
+                _heldButton.ExternalPointerRay = _cam.ScreenPointToRay(mouse.position.ReadValue());
+            }
+
             // Right drag: rotate puzzle box around world up & camera right
-            if (mouse.rightButton.isPressed)
+            // (not while it is held behind the iris: starting, paused or finished)
+            if (mouse.rightButton.isPressed && !PuzzleBoard.ClockHeld)
             {
                 Vector2 delta = mouse.delta.ReadValue();
                 puzzleBoard.transform.Rotate(Vector3.up, -delta.x * rotateSpeed, Space.World);
@@ -98,7 +137,7 @@ namespace CogVR.VR
 
             // Scroll wheel: move board closer/farther
             float scroll = mouse.scroll.ReadValue().y;
-            if (Mathf.Abs(scroll) > 0.01f)
+            if (Mathf.Abs(scroll) > 0.01f && !PuzzleBoard.ClockHeld)
             {
                 Vector3 dir = (puzzleBoard.transform.position - _cam.transform.position).normalized;
                 puzzleBoard.transform.position += dir * (-Mathf.Sign(scroll) * zoomSpeed);
