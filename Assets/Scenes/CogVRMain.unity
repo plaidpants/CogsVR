@@ -907,7 +907,7 @@ MonoBehaviour:
   m_FallbackScreenDPI: 96
   m_DefaultSpriteDPI: 96
   m_DynamicPixelsPerUnit: 1
-  m_PresetInfoIsWorld: 0
+  m_PresetInfoIsWorld: 1
 --- !u!223 &222177092
 Canvas:
   m_ObjectHideFlags: 0
@@ -1524,6 +1524,9 @@ MonoBehaviour:
   m_StartingMultipleGrabTransformers: []
   m_AddDefaultGrabTransformers: 1
   thumbstickRotateSpeed: 110
+  thumbstickMoveSpeed: 1.2
+  minZOffset: -0.9
+  maxZOffset: 2.2
 --- !u!114 &441962131
 MonoBehaviour:
   m_ObjectHideFlags: 0
