@@ -38,3 +38,6 @@
 /BuildQuest/
 *.apk
 *.aab
+
+# In-game Quest screenshots show the original game's art: kept locally for the store page, not in git
+StoreAssets/SideQuest/com.SwivelChairGames.CogsVR-*.jpg
