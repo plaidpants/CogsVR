@@ -62,6 +62,15 @@ namespace CogVR.VR
             // The old debug panel (Prev/Next/Reset) is superseded by the mechanical menus.
             var oldHud = GameObject.Find("VR_HUD_Canvas");
             if (oldHud != null) oldHud.SetActive(false);
+            _oldHud = oldHud;
+        }
+
+        private static GameObject _oldHud;
+
+        /// <summary>Brings the old panel back when setup fails: it has the Retry button.</summary>
+        public static void ShowSetupPanel()
+        {
+            if (_oldHud != null) _oldHud.SetActive(true);
         }
 
         /// <summary>A small, dark, warm environment for metal to reflect instead of the blue sky.</summary>

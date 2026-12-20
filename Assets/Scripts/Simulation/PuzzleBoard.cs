@@ -275,9 +275,13 @@ namespace CogVR.Simulation
                 // Wait until all pressurized balloons finish inflating (plus brief settle) before floating away
                 if (_solvedElapsed >= 0.90f && AreAllBalloonsInflated())
                 {
-                    if (_balloonsReadyAt < 0f) _balloonsReadyAt = _solvedElapsed;
+                    if (_balloonsReadyAt < 0f)
+                    {
+                        _balloonsReadyAt = _solvedElapsed;
+                        _balloonLiftNeeded = MeasureBoardHeight() + 0.5f;
+                    }
                     float floatRamp = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((_solvedElapsed - 0.90f) / 1.0f));
-                    transform.position += Vector3.up * (Time.deltaTime * 0.22f * floatRamp);
+                    transform.position += Vector3.up * (Time.deltaTime * BalloonRiseSpeed * floatRamp);
                     if (_hasPropeller)
                         transform.Rotate(Vector3.up, Time.deltaTime * 45f * floatRamp, Space.World);
                 }
@@ -345,7 +349,7 @@ namespace CogVR.Simulation
             if (IsSolved && _jackTransform != null)
             {
                 _jackAnimTime += Time.deltaTime;
-                float popDelay = _jackPopClip != null ? Mathf.Max(0f, _jackPopClip.length - 0.65f) : 0f;
+                float popDelay = JackPopDelay;
                 if (_jackAnimTime >= popDelay)
                 {
                     float t = Mathf.Clamp01((_jackAnimTime - popDelay) / 0.40f);
@@ -476,6 +480,30 @@ namespace CogVR.Simulation
         /// popping, balloons inflating and floating off, the rocket lifting off, the propeller or
         /// spinner taking off. Plain machines get a short moment. Capped so it never hangs.
         /// </summary>
+        // The mechanical pop in the jack-in-the-box sample comes about 10.5 s in (the tune plays on after).
+        private float JackPopDelay => _jackPopClip != null ? Mathf.Min(10.5f, _jackPopClip.length) : 0f;
+
+        private const float ChimeRingOnSeconds = 2f;
+
+        /// <summary>The credits puzzles: once solved, their parchment scrolls the credits.</summary>
+        public bool HasCreditsScroll => _scrollerMaterials.Count > 0;
+
+        private const float BalloonRiseSpeed = 0.22f;   // m/s once the balloons have lifted off
+        private float _balloonLiftNeeded = 1.5f;
+
+        /// <summary>Height of the board's visible meshes (not particles), for the balloon lift-off.</summary>
+        private float MeasureBoardHeight()
+        {
+            bool any = false;
+            var b = new Bounds(transform.position, Vector3.zero);
+            foreach (var r in GetComponentsInChildren<MeshRenderer>())
+            {
+                if (!r.enabled) continue;
+                if (!any) { b = r.bounds; any = true; } else b.Encapsulate(r.bounds);
+            }
+            return any ? Mathf.Clamp(b.size.y, 0.3f, 3f) : 1f;
+        }
+
         public bool IsSolveShowFinished
         {
             get
@@ -485,17 +513,21 @@ namespace CogVR.Simulation
                 float need = 1.2f;
                 if (_jackTransform != null)
                 {
-                    float popDelay = _jackPopClip != null ? Mathf.Max(0f, _jackPopClip.length - 0.65f) : 0f;
+                    float popDelay = JackPopDelay;
                     need = Mathf.Max(need, popDelay + 0.4f + 1.2f);
                 }
                 if (_hasRocket) need = Mathf.Max(need, 4.5f);
                 if (_hasBalloon)
                 {
                     if (_balloonsReadyAt < 0f) return false;          // still inflating
-                    need = Mathf.Max(need, _balloonsReadyAt + 3.0f);  // then float away for a while
+                    // Then float away until the whole board has risen clear of the iris: its own
+                    // height plus a margin, at the float speed (after the one-second ramp up).
+                    need = Mathf.Max(need, _balloonsReadyAt + 0.5f + _balloonLiftNeeded / BalloonRiseSpeed);
                 }
                 else if (_hasPropeller) need = Mathf.Max(need, 3.5f);
                 if (_hasSpinner) need = Mathf.Max(need, 2.5f);
+                // Let chimes ring on a little so the tune finishes before the machine goes.
+                if (_allTiles.Exists(tile => tile != null && tile.HasChime)) need += ChimeRingOnSeconds;
                 // Never hang (e.g. balloons that can't fill), but never cut a known show short:
                 // the jack-in-the-box tune runs about 18 s before the pop.
                 if (t >= Mathf.Max(9f, need)) return true;
@@ -875,10 +907,21 @@ namespace CogVR.Simulation
 
             WasSolverUsed = true;
             float stepDelay = moves.Count > 120 ? 0.07f : 0.14f;
-            foreach (var (tile, dir) in moves)
+            for (int i = 0; i < moves.Count;)
             {
+                var (tile, dir) = moves[i];
                 if (ct.IsCancellationRequested || IsSolved || tile == null) break;
+                // The search plans single steps; a run of them that walks the gap straight back
+                // along a line is one push of the farthest tile, as a player would make it.
+                int run = LinePushRunLength(moves, i);
+                if (run > 1 && TryPushLine(moves[i + run - 1].tile.CurrentSlot, dir))
+                {
+                    i += run;
+                    yield return new WaitForSeconds(stepDelay * (1f + 0.35f * (run - 1)));
+                    continue;
+                }
                 TrySlideTile(tile, dir);
+                i++;
                 yield return new WaitForSeconds(stepDelay);
             }
 
@@ -888,6 +931,37 @@ namespace CogVR.Simulation
             }
             _solveCoroutine = null;
             OnAutoSolveStateChanged?.Invoke(false);
+        }
+
+        /// <summary>
+        /// How many of the planned single steps from <paramref name="start"/> make one straight push:
+        /// each next step moves the tile directly behind the previous one, the same way, so
+        /// pushing the last of them slides the whole line into the gap at once (same result).
+        /// </summary>
+        private int LinePushRunLength(List<(TileInstance tile, SlideDirection dir)> moves, int start)
+        {
+            if (CurrentPuzzle == null) return 1;
+            var (first, dir) = moves[start];
+            if (first == null) return 1;
+            int slotCount = CurrentPuzzle.BoardSlots.Count;
+            int gap = GetNeighbor(CurrentPuzzle.BoardSlots[first.CurrentSlot], dir);
+            if (gap < 0 || _slotOccupants.ContainsKey(gap)) return 1;
+
+            int run = 1;
+            int ahead = first.CurrentSlot;
+            for (int k = start + 1; k < moves.Count; k++)
+            {
+                var (t, d) = moves[k];
+                if (t == null || d != dir || !t.IsMovable) break;
+                int s = t.CurrentSlot;
+                if (s < 0 || s >= slotCount) break;
+                var slot = CurrentPuzzle.BoardSlots[s];
+                if (!CanSlideInDirection(slot, dir) || GetNeighbor(slot, dir) != ahead) break;
+                if (!_slotOccupants.TryGetValue(s, out var occ) || occ != t) break;
+                ahead = s;
+                run++;
+            }
+            return run;
         }
 
         public void StopTargetTuneSample()

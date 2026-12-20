@@ -631,30 +631,36 @@ namespace CogVR.VR
 
         // ---- the auto-solver: a Solve row (a copy of the Pause row) on the blank plank above Pause
 
-        // In the Quit box's space: level with the Pause row (its base sits 1.2734 left of the Quit
-        // base), on the upper plank (the music-preview plank's mirror, y +0.67), a little proud of
-        // the plank face so the copy doesn't fight it.
-        private static readonly Vector3 SolveRowPosition = new Vector3(-1.2734f, 0.67f, -0.79f);
+        // Gap between the bottom of the Moves panel and the top of the Solve row (rig units).
+        private const float SolveRowGap = 0.06f;
         private static readonly Vector3 SolvePlateSize = new Vector3(1.3f, 0.45f, 0.15f);   // the gold plate, row units
         private CogsUiButton _solveButton;
         private TextMeshPro _solveLabel;
 
         private void BuildSolveRow()
         {
-            var quit = _rig.Find(PHudQuit);
+            var moves = _rig.Find(PHudCounter);
             var pauseRow = _rig.Find(PHudPauseButton);
             var slab = pauseRow != null ? pauseRow.Find("default") : null;
             var pauseButton = pauseRow != null ? pauseRow.Find("uiButtonPauseBase") : null;
             var pauseText = pauseRow != null ? pauseRow.Find("textHudPause") : null;
-            if (quit == null || slab == null || pauseButton == null)
+            if (moves == null || slab == null || pauseButton == null)
             {
                 Debug.LogWarning("[CogVR] Solve button not built: HUD parts not found.");
                 return;
             }
 
+            // Hangs just under the Moves panel on the timer tower (under the clock that replaces
+            // it in the challenges), so it moves with it: centred, front faces flush, top a little
+            // below the panel's bottom edge. Parked on the rig itself until then, so no panel's
+            // fade claims it; it follows its panel's fade itself (TickSolveRowFade).
             var row = new GameObject("uiMeshHudSolve").transform;
-            row.SetParent(quit, false);
-            row.localPosition = SolveRowPosition;
+            row.SetParent(_rig.transform, false);
+            Bounds slabB = LocalBounds(slab, slab.parent);
+            _solvePoseMoves = UnderPanel(LocalBounds(moves.Find("default") ?? moves, moves), slabB);
+            if (_hudClock != null) _solvePoseClock = UnderPanel(LocalBounds(_hudClock, _hudClock), slabB);
+            _solveRow = row;
+            _solveAnchorMoves = moves;
             Instantiate(slab.gameObject, row, false).name = "default";
             var button = Instantiate(pauseButton.gameObject, row, false);
             button.name = "uiButtonSolveBase";
@@ -680,6 +686,65 @@ namespace CogVR.VR
                 box.size = new Vector3(SolvePlateSize.x * Mathf.Abs(rs.x / ls.x), SolvePlateSize.y * Mathf.Abs(rs.y / ls.y), SolvePlateSize.z * Mathf.Abs(rs.z / ls.z));
             }
             _solveButton = ButtonAt(round, _ => ToggleSolver(), 600f, MenuScreen.Hud);
+            _solveFade = new CogsUiFadeGroup();
+            foreach (var r in row.GetComponentsInChildren<Renderer>(true)) _solveFade.Add(r);
+            row.gameObject.SetActive(false);   // until the HUD comes in
+        }
+
+        private Transform _solveRow, _solveAnchorMoves;
+        private Vector3 _solvePoseMoves, _solvePoseClock;
+        private CogsUiFadeGroup _solveFade;
+        private CogsUiFader _solveFader;
+
+        private static Vector3 UnderPanel(Bounds panel, Bounds slab) => new Vector3(
+            panel.center.x - slab.center.x,
+            panel.min.y - SolveRowGap - slab.max.y,
+            panel.min.z - slab.min.z);
+
+        /// <summary>Hangs the Solve row under the Moves panel, or under the clock in the challenges.</summary>
+        private void AttachSolveRow(bool basic)
+        {
+            if (_solveRow == null) return;
+            Transform anchor = basic || _hudClock == null ? _solveAnchorMoves : _hudClock;
+            _solveRow.SetParent(anchor, false);
+            _solveRow.localPosition = anchor == _hudClock ? _solvePoseClock : _solvePoseMoves;
+            _solveRow.localRotation = Quaternion.identity;
+            _solveRow.localScale = Vector3.one;
+            _solveRow.gameObject.SetActive(_gm == null || _gm.ShowSolveButton);
+            // Fade with the nearest panel above it.
+            _solveFader = null;
+            int best = -1;
+            foreach (var f in _faders)
+            {
+                if (f.Frame.Tf == null || !anchor.IsChildOf(f.Frame.Tf)) continue;
+                int d = Depth(f.Frame.Tf);
+                if (d > best) { best = d; _solveFader = f; }
+            }
+        }
+
+        private void TickSolveRowFade()
+        {
+            if (_solveFade != null && _solveRow != null && _solveRow.gameObject.activeInHierarchy)
+                _solveFade.SetAlpha(_solveFader != null ? _solveFader.Alpha : 1f);
+        }
+
+        /// <summary>Bounds of a part's meshes in another transform's space (pose independent).</summary>
+        private static Bounds LocalBounds(Transform part, Transform space)
+        {
+            bool any = false;
+            var b = new Bounds();
+            foreach (var mf in part.GetComponentsInChildren<MeshFilter>(true))
+            {
+                if (mf.sharedMesh == null) continue;
+                Bounds mb = mf.sharedMesh.bounds;
+                for (int c = 0; c < 8; c++)
+                {
+                    var corner = new Vector3((c & 1) == 0 ? mb.min.x : mb.max.x, (c & 2) == 0 ? mb.min.y : mb.max.y, (c & 4) == 0 ? mb.min.z : mb.max.z);
+                    var p = space.InverseTransformPoint(mf.transform.TransformPoint(corner));
+                    if (!any) { b = new Bounds(p, Vector3.zero); any = true; } else b.Encapsulate(p);
+                }
+            }
+            return b;
         }
 
         /// <summary>Starts the built-in solver on the current board, or stops it if it is running.</summary>
@@ -1636,6 +1701,8 @@ namespace CogVR.VR
             _levelEnding = false;
             _awaitingBoard = true;
             _pendingResult = null;
+            CancelBoardFade();
+            if (_creditsWaiting) { _creditsWaiting = false; SetTexts("textHudPause", Str("strPause")); }
             _select.Extro();
             HideDetails();
             HudIntro();
@@ -1741,7 +1808,14 @@ namespace CogVR.VR
             ShowBoardRenderers();
             _iris.Unpause();
             Sfx("irisOpen");
-            At(BoardSlideMs, () => { if (!_levelEnding && _screen == MenuScreen.Hud) HoldBoard(false); });
+            At(BoardSlideMs, () =>
+            {
+                if (_levelEnding || _screen != MenuScreen.Hud) return;
+                HoldBoard(false);
+                // Testing: play through the levels with the solver.
+                if (_gm != null && _gm.AutoPlayLevels && _board != null && !_board.IsSolved && !_board.IsAutoSolving)
+                    _board.SolvePuzzleForTesting();
+            });
         }
 
         /// <summary>Pause or level end: slide it behind the iris from where the player had it, then hide it.</summary>
@@ -1765,6 +1839,62 @@ namespace CogVR.VR
             Sfx("irisOpen");
             if (tf == null) { HoldBoard(false); return; }
             StartSlide(tf.position, _playPosition, hideAfter: false, releaseAfter: true);
+        }
+
+        // ---- the end of a level: fade the machine out behind the closing iris
+
+        private const float BoardFadeMs = 1000f;
+        private CogsUiFadeGroup _boardFade;
+        private float _boardFadeT = -1f;     // 0..1 while fading, -1 when no fade is running
+        private Action _whenBoardGone;
+
+        private void FadeBoardAway()
+        {
+            var tf = BoardTransform;
+            HoldBoard(true);
+            _iris.Pause();
+            Sfx("irisClose");
+            _boardFade?.Dispose();
+            _boardFade = null;
+            _boardFadeT = -1f;
+            if (tf == null) return;
+            _boardFade = new CogsUiFadeGroup();
+            foreach (var r in tf.GetComponentsInChildren<Renderer>())
+            {
+                if (r is ParticleSystemRenderer || !r.enabled) continue;
+                _boardFade.Add(r);
+            }
+            // Steam and sparks: stop making more and let what is out die away.
+            foreach (var ps in tf.GetComponentsInChildren<ParticleSystem>())
+                ps.Stop(true, ParticleSystemStopBehavior.StopEmitting);
+            _boardFadeT = 0f;
+        }
+
+        private void CancelBoardFade()
+        {
+            _whenBoardGone = null;
+            _boardFade?.Dispose();
+            _boardFade = null;
+            _boardFadeT = -1f;
+        }
+
+        private void TickBoardFade(float dtMs)
+        {
+            if (_boardFadeT >= 0f && _boardFadeT < 1f)
+            {
+                _boardFadeT = Mathf.Min(1f, _boardFadeT + dtMs / BoardFadeMs);
+                _boardFade?.SetAlpha(1f - Mathf.SmoothStep(0f, 1f, _boardFadeT));
+            }
+            // Remove it once the iris is fully shut and the fade is over.
+            if (_whenBoardGone != null && _iris != null && _iris.PauseComplete && (_boardFadeT < 0f || _boardFadeT >= 1f))
+            {
+                var next = _whenBoardGone;
+                _whenBoardGone = null;
+                next();
+                _boardFade?.Dispose();   // the board is gone; drop the faded copies
+                _boardFade = null;
+                _boardFadeT = -1f;
+            }
         }
 
         private void StartSlide(Vector3 from, Vector3 to, bool hideAfter, bool releaseAfter)
@@ -1933,6 +2063,7 @@ namespace CogVR.VR
                 _hudCounter.HideNow();
             }
             if (_hudClock != null) _hudClock.gameObject.SetActive(!basic);
+            AttachSolveRow(basic);
             _hudDrivewheel.Intro(force: true);
         }
 
@@ -1952,8 +2083,21 @@ namespace CogVR.VR
             _hudCounterweight.Play(Clip($"animHudCounterweight{s}"));
         }
 
+        private bool _creditsWaiting;
+
         private void OnPause()
         {
+            if (_creditsWaiting)
+            {
+                // Done reading the credits: close up and show the results.
+                _creditsWaiting = false;
+                _screen = MenuScreen.None;
+                SetTexts("textHudPause", Str("strPause"));
+                var show = _pendingResult;
+                _pendingResult = null;
+                show?.Invoke();
+                return;
+            }
             if (_board != null && _board.IsAutoSolving) _board.StopAutoSolver();
             At(100, () =>
             {
@@ -1988,6 +2132,7 @@ namespace CogVR.VR
                 HoldBoard(true);
                 _levelEnding = false;
                 _pendingResult = null;
+                CancelBoardFade();
                 if (_previewButton != null) _previewButton.Active = false;
                 ResetHudCounters();
                 _gm?.RetryLevel();
@@ -2035,15 +2180,17 @@ namespace CogVR.VR
             _screen = MenuScreen.None;
             _pendingResult = () =>
             {
-                SendBoardBack();                  // the finished machine retreats behind the iris
-                At(1100, () =>
+                // The iris closes while the finished machine fades away where it is (a rocket or
+                // balloons may be well up and outside the iris); it is only removed once both are done.
+                FadeBoardAway();
+                _whenBoardGone = () =>
                 {
                     _gm?.AbortLevel();
                     if (_mode == CogsGameMode.Basic)
                         ShowDebrief(e, moves, elapsedSeconds, prevDone, prevTime, prevMoves, solverUsed);
                     else
                         ShowChallengeSuccess(solverUsed);
-                });
+                };
             };
         }
 
@@ -2094,6 +2241,7 @@ namespace CogVR.VR
             Sfx("frameSuccessIntro");
             Sfx("frameExtro");
             _screen = MenuScreen.Debrief;
+            AutoContinue(_debrief, MenuScreen.Debrief);
         }
 
         private static void SetRotator(Transform rot, int quarterTurns)
@@ -2117,6 +2265,16 @@ namespace CogVR.VR
             return delay + 750f;
         }
 
+        /// <summary>Testing (auto-play): leave the results screen for the next level once it has been shown.</summary>
+        private void AutoContinue(CogsUiFrame panel, MenuScreen screen)
+        {
+            if (_gm == null || !_gm.AutoPlayLevels) return;
+            At(AutoContinueMs, () => { if (_screen == screen) OnExitResult(panel, nextLevel: true); });
+        }
+
+        private const int AutoContinueMs = 4500;   // long enough to read the results
+        private const int AutoStartMs = 2500;      // the list and cards settle first
+
         private void ShowChallengeSuccess(bool solverUsed)
         {
             // The gold award cog and stars only for a challenge won by the player (a solver run
@@ -2136,6 +2294,7 @@ namespace CogVR.VR
             Sfx("frameSuccessIntro");
             Sfx("frameExtro");
             _screen = MenuScreen.ChallengeSuccess;
+            AutoContinue(_success, MenuScreen.ChallengeSuccess);
         }
 
         private void ChallengeFailed()
@@ -2166,11 +2325,18 @@ namespace CogVR.VR
             });
             At(300, () =>
             {
+                bool advanced = false;
                 if (nextLevel && Levels != null && _level + 1 < Levels.Count)
+                {
                     _selection = _level + 1;
+                    advanced = true;
+                }
                 else if (_level >= 0)
                     _selection = _level;
                 SelectIntro();
+                // Testing (auto-play): start the next puzzle too; stops after the last one.
+                if (advanced && _gm != null && _gm.AutoPlayLevels)
+                    At(AutoStartMs, () => { if (_screen == MenuScreen.Select) OnSelectPlay(); });
             });
         }
 
@@ -2209,13 +2375,23 @@ namespace CogVR.VR
             RunTimeline();
             TickTuneIndicators(dt);
             TickBoardSlide(dt);
+            TickBoardFade(dt);
             UpdateVolumeDrag();
             UpdateMenuMusic();
             // Last, after the timeline has switched panels on and set their first pose, so a panel
             // never draws a frame at full strength before its fade applies.
             for (int i = 0; i < _faders.Count; i++) _faders[i].Tick();
+            TickSolveRowFade();
 
-            if (_pendingResult != null && (_board == null || !_board.gameObject.activeInHierarchy || _board.IsSolveShowFinished))
+            if (_pendingResult != null && !_creditsWaiting && _board != null && _board.gameObject.activeInHierarchy &&
+                _board.IsSolved && _board.HasCreditsScroll && !(_gm != null && _gm.AutoPlayLevels))
+            {
+                // The credits: let the player read them; the Pause button (now "Continue") ends it.
+                _creditsWaiting = true;
+                _screen = MenuScreen.Hud;
+                SetTexts("textHudPause", Str("strContinue"));
+            }
+            if (_pendingResult != null && !_creditsWaiting && (_board == null || !_board.gameObject.activeInHierarchy || _board.IsSolveShowFinished))
             {
                 var show = _pendingResult;
                 _pendingResult = null;

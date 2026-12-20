@@ -510,6 +510,21 @@ namespace CogVR.VR
             _targets.Add(t);
         }
 
+        /// <summary>Destroys the faded material copies (for groups made for one-off fades).</summary>
+        public void Dispose()
+        {
+            foreach (var t in _targets)
+            {
+                if (t.Faded == null) continue;
+                // Put the originals back first, in case the part outlives the fade.
+                if (t.Renderer != null && t.Original != null) t.Renderer.sharedMaterials = t.Original;
+                foreach (var m in t.Faded) if (m != null) UnityEngine.Object.Destroy(m);
+                t.Faded = null;
+            }
+            _targets.Clear();
+            _applied = 1f;
+        }
+
         public void SetAlpha(float a)
         {
             if (Mathf.Abs(a - _applied) < 0.01f && !(a >= 0.999f && _applied < 0.999f)) return;

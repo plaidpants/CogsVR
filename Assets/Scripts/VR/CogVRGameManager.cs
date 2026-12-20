@@ -11,6 +11,17 @@ namespace CogVR.VR
     public class CogVRGameManager : MonoBehaviour
     {
         [Header("Scene References")]
+        [Header("Testing")]
+        [Tooltip("Solver runs count as if the puzzle were solved by hand: time, moves, awards and challenge wins are recorded.")]
+        [SerializeField] private bool solverRunsCount;
+        [Tooltip("Plays through the levels: the solver starts on each puzzle once it is revealed, and the results are continued past automatically.")]
+        [SerializeField] private bool autoPlayLevels;
+        [Tooltip("Show the Solve button (built-in solver) on the timer tower.")]
+        [SerializeField] private bool showSolveButton = true;
+        public bool ShowSolveButton => showSolveButton;
+        public bool SolverRunsCount => solverRunsCount;
+        public bool AutoPlayLevels => autoPlayLevels;
+
         [SerializeField] private CogsAssetLibrary assetLibrary;
         [SerializeField] private PuzzleBoard puzzleBoard;
         [SerializeField] private PuzzleBoxManipulator boxManipulator;
@@ -75,11 +86,18 @@ namespace CogVR.VR
             _waitingForCogsData = false;
             if (titleText != null) titleText.text = "Cogs VR";
             if (statusText != null) statusText.text = "Checking Cogs game files...";
+            // The old status canvas is hidden on the dark stage; this is what the player sees.
+            if (_loading != null) _loading.Finish();   // a retry starts with a fresh panel
+            _loading = CogVRLoadingPanel.Create();
 
             bool ready = false;
             string errMsg = null;
             yield return assetLibrary.EnsureAssetsReady(
-                status => { if (statusText != null) statusText.text = status; },
+                status =>
+                {
+                    if (statusText != null) statusText.text = status;
+                    if (_loading != null) _loading.Report(status);
+                },
                 (ok, msg) => { ready = ok; errMsg = msg; });
 
             if (!ready)
@@ -87,6 +105,7 @@ namespace CogVR.VR
                 _waitingForCogsData = true;
                 if (titleText != null) titleText.text = "Cogs VR Setup";
                 if (statusText != null) statusText.text = errMsg;
+                ShowSetupFailure(errMsg);
                 if (_resetBtnLabel != null) _resetBtnLabel.text = "Retry";
                 yield break;
             }
@@ -96,6 +115,7 @@ namespace CogVR.VR
             {
                 if (assetLibrary.Levels.Count > 0)
                 {
+                    if (_loading != null) { _loading.Finish(); _loading = null; }
                     InitMechanicalUiRig();
                     if (_mechanicalUiRig != null && _mechanicalUiRig.IsBuilt)
                     {
@@ -111,6 +131,7 @@ namespace CogVR.VR
                     _waitingForCogsData = true;
                     if (titleText != null) titleText.text = "Cogs VR Setup";
                     if (statusText != null) statusText.text = "Failed to load levelInfo.txt from Cogs_Data. Press Retry.";
+                    ShowSetupFailure("Failed to load levelInfo.txt from Cogs_Data. Press Retry.");
                     if (_resetBtnLabel != null) _resetBtnLabel.text = "Retry";
                 }
             });
@@ -136,8 +157,17 @@ namespace CogVR.VR
             }
         }
 
+        private CogVRLoadingPanel _loading;
+
+        private void ShowSetupFailure(string message)
+        {
+            if (_loading != null) _loading.ShowError(message);
+            CogVREnvironment.ShowSetupPanel();   // its Retry button starts the import again
+        }
+
         public void ShowMainMenu()
         {
+            CogVRBackdrop.ShowForMenu(assetLibrary);
             if (puzzleBoard != null)
             {
                 puzzleBoard.StopAutoSolver();
@@ -304,6 +334,7 @@ namespace CogVR.VR
                 if (puzzle != null && puzzleBoard != null)
                 {
                     puzzleBoard.BuildPuzzle(puzzle);
+                    CogVRBackdrop.Show(assetLibrary, puzzle.Background);
                     if (_playTuneBtnGo != null)
                         _playTuneBtnGo.SetActive(puzzleBoard.HasTargetTune);
                     if (boxManipulator != null) boxManipulator.ResetPoseToDistance(1.0f);
@@ -411,10 +442,11 @@ namespace CogVR.VR
             // The menu reads the previous bests for its debrief, so it hears about the solve
             // before the new results are saved below.
             bool menu = MenuActive;
+            bool solverUsed = puzzleBoard != null && puzzleBoard.WasSolverUsed && !solverRunsCount;
             if (menu && puzzleBoard != null)
-                _menu.NotifySolved(_currentLevelIndex, puzzleBoard.MoveCount, puzzleBoard.ElapsedTime, puzzleBoard.WasSolverUsed);
+                _menu.NotifySolved(_currentLevelIndex, puzzleBoard.MoveCount, puzzleBoard.ElapsedTime, solverUsed);
 
-            if (puzzleBoard != null && puzzleBoard.WasSolverUsed)
+            if (solverUsed)
             {
                 if (statusText != null)
                     statusText.text = "Solved (Auto-Solver used — high score not recorded). Press Next to continue.";
