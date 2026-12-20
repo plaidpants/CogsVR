@@ -12,8 +12,10 @@ Play all **51 original 2D and 3D steampunk contraptions**—flat boards, two-sid
 - **All 51 Original Puzzles:** Full simulation of meshing single & compound gear trains (2:1, 1:2, 1:3, 3:1, internal ring gears), pressurized multi-color steam & color-mixing pipes, flame thrusters, inflating balloons, propellers, rockets, jack-in-the-box, musical peg-and-hammer chimes, and the scrolling parchment End Credits.
 - **On-Device Runtime Importer:** Drop your Steam `Cogs_Data` folder onto your Quest once—on first launch, CogsVR extracts puzzles, localization text, 3D meshes, textures/normal maps, prefab materials, and FMOD audio on a background thread (keeping VR head tracking smooth) and caches them locally for fast subsequent startups.
 - **3D Spatialized Steampunk Audio:** Chime bells, steam/fire nozzles, meshing gears, tile slides, and clanks emit from their 3D world positions on the contraption, paired with original background music (automatically muted on musical chime levels).
-- **VR Steampunk Clock HUD:** World-space brass clock stand with animated rolling move/time counter drums, persistent Gold/Silver/Bronze medal & personal-best tracking, and a **Play Tune** button to preview the target melody on chime levels.
-- **Asynchronous Auto-Solver (`Solve` / `Stop`):** Background-threaded A* puzzle solver for hints or testing that animates each tile slide step-by-step without freezing VR head tracking (using the solver disables high-score recording for that run).
+- **The Original Mechanical Menus in VR:** The main menu, How to Play, Options, the puzzle-select scroll, details and awards cards, the timer-tower HUD, pause stack, results debrief and challenge panels, rebuilt at runtime from your own `Cogs_Data` and driven by the original animations, with rolling number drums, bronze/silver/gold award cogs, the ten-star meter and Master Mechanic.
+- **Time & Moves Challenges:** Each with its own starting layouts, a run-down clock and its own best-time/moves records.
+- **Dark Stage & Original Backdrops:** A single spotlight on the puzzle and menus, each puzzle's own background picture behind it, the iris with a brass rim, and finishing shows (jack-in-the-box, balloons, rockets, chime tunes) that play out before the results.
+- **Asynchronous Auto-Solver (`Solve` / `Stop`):** Background-threaded puzzle solver for hints or testing that animates the solution (sliding whole lines where it can) without freezing VR head tracking (using the solver disables high-score recording for that run).
 
 ---
 
@@ -42,7 +44,9 @@ Play all **51 original 2D and 3D steampunk contraptions**—flat boards, two-sid
 | **Left Thumbstick** | Rotate the puzzle contraption |
 | **Right Thumbstick Up / Down** | Move puzzle closer / farther |
 | **Right Thumbstick Left / Right** | Rotate puzzle left / right |
-| **HUD Buttons** | `Prev`, `Reset`, `Solve` / `Stop`, `Next`, and `Play Tune` (on chime puzzles) |
+| **Menu Buttons & Dials** | Point and pull the trigger to press; drag the Options volume needles |
+| **Thumbstick Up / Down (puzzle select)** | Scroll the puzzle list |
+| **Timer-Tower Buttons** | `Pause` / `Unpause`, `Retry`, `Quit`, `Solve` / `Stop`, and the tune preview (on chime puzzles) |
 
 ---
 
