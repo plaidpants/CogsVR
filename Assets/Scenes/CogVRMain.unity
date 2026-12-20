@@ -2689,6 +2689,9 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 7c31e58642bb64d408d645f81aafc4c3, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
+  solverRunsCount: 0
+  autoPlayLevels: 0
+  showSolveButton: 1
   assetLibrary: {fileID: 1455226779}
   puzzleBoard: {fileID: 441962131}
   boxManipulator: {fileID: 441962130}
