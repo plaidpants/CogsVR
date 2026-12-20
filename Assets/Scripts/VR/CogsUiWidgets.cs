@@ -251,8 +251,19 @@ namespace CogVR.VR
         private readonly Transform _root;
         private readonly List<Transform> _blades;
         private readonly CogsUiFadeGroup _fade = new CogsUiFadeGroup();
+        private readonly CogsUiFadeGroup _rimFade = new CogsUiFadeGroup();
         private float _pauseMs;      // 0 = closed, PauseTimeMs = open
         private bool _paused = true;
+
+        // A thin metal rim round the iris: the blades are only seen inside it (a depth-only
+        // annulus outside it hides the rest), so it reads as one round shutter. Opening, the
+        // blades slide under the rim and fade, then the rim fades last.
+        private Renderer _mask;
+        // Rim radius as a fraction of the closed blades' outermost corners: where the shutter
+        // still reads as solid all the way round (picked against the closed iris on Quest).
+        private const float RimOfFarthest = 0.81f;
+        private const float RimTubeFraction = 0.022f;     // tube radius as a fraction of the rim radius
+        private static readonly Color RimColour = new Color(0.72f, 0.58f, 0.34f);
 
         public CogsUiIris(Transform root, List<Transform> blades)
         {
@@ -261,6 +272,117 @@ namespace CogVR.VR
             if (root != null)
                 foreach (var r in root.GetComponentsInChildren<Renderer>(true)) _fade.Add(r);
             Apply();
+            try { BuildRim(); }
+            catch (System.Exception ex) { Debug.LogWarning("[CogVR] Iris rim not built: " + ex.Message); }
+            Apply();
+        }
+
+        /// <summary>
+        /// Measures the closed iris (blades as they stand now, closed) in the root's space: the rim
+        /// goes at a fixed fraction of the blades' outermost corners; the mask reaches as far as
+        /// the blades ever go when open. The blades themselves are left as they are.
+        /// </summary>
+        private void BuildRim()
+        {
+            if (_root == null || _blades.Count == 0) return;
+            float farthest = 0f, minZ = float.MaxValue;
+            Material bladeMat = null;
+            foreach (var blade in _blades)
+            {
+                if (blade == null) continue;
+                foreach (var mf in blade.GetComponentsInChildren<MeshFilter>(true))
+                {
+                    var mesh = mf.sharedMesh;
+                    if (mesh == null || !mesh.isReadable) continue;
+                    var mr = mf.GetComponent<MeshRenderer>();
+                    if (bladeMat == null && mr != null) bladeMat = mr.sharedMaterial;
+                    foreach (var v in mesh.vertices)
+                    {
+                        Vector3 p = _root.InverseTransformPoint(mf.transform.TransformPoint(v));
+                        float rad = new Vector2(p.x, p.y).magnitude;
+                        if (rad > farthest) farthest = rad;
+                        if (p.z < minZ) minZ = p.z;
+                    }
+                }
+            }
+            if (farthest <= 0f || bladeMat == null) return;
+            float rim = farthest * RimOfFarthest;
+            float outer = farthest + BladeScale * OpenSpread + rim * 0.1f;   // as far as they ever slide
+            float front = minZ - rim * 0.01f;                    // just in front of the blades (toward the player)
+            float tube = rim * RimTubeFraction;
+
+            var rimGo = new GameObject("CogVR_IrisRim");
+            rimGo.transform.SetParent(_root, false);
+            rimGo.transform.localPosition = new Vector3(0f, 0f, front);
+            rimGo.AddComponent<MeshFilter>().sharedMesh = Torus(rim, tube, 128, 12);
+            var rimMat = new Material(bladeMat.shader) { name = "CogVR_IrisRim" };
+            rimMat.color = RimColour;
+            if (rimMat.HasProperty("_BaseColor")) rimMat.SetColor("_BaseColor", RimColour);
+            if (rimMat.HasProperty("_Metallic")) rimMat.SetFloat("_Metallic", 0.85f);
+            if (rimMat.HasProperty("_Smoothness")) rimMat.SetFloat("_Smoothness", 0.7f);
+            var rimR = rimGo.AddComponent<MeshRenderer>();
+            rimR.sharedMaterial = rimMat;
+            _rimFade.Add(rimR);
+
+            var maskShader = Shader.Find("CogVR/DepthMask");
+            if (maskShader == null) return;
+            var maskGo = new GameObject("CogVR_IrisMask");
+            maskGo.transform.SetParent(_root, false);
+            maskGo.transform.localPosition = new Vector3(0f, 0f, front);
+            maskGo.AddComponent<MeshFilter>().sharedMesh = Annulus(rim, outer, 128);
+            _mask = maskGo.AddComponent<MeshRenderer>();
+            _mask.sharedMaterial = new Material(maskShader) { name = "CogVR_IrisMask" };
+            _mask.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        }
+
+        private static Mesh Torus(float radius, float tube, int seg, int sides)
+        {
+            var v = new List<Vector3>(); var n = new List<Vector3>(); var t = new List<int>();
+            for (int i = 0; i <= seg; i++)
+            {
+                float a = i / (float)seg * Mathf.PI * 2f;
+                var c = new Vector3(Mathf.Cos(a), Mathf.Sin(a), 0f);
+                for (int j = 0; j <= sides; j++)
+                {
+                    float b = j / (float)sides * Mathf.PI * 2f;
+                    var dir = c * Mathf.Cos(b) + Vector3.forward * Mathf.Sin(b);
+                    v.Add(c * radius + dir * tube);
+                    n.Add(dir);
+                }
+            }
+            int row = sides + 1;
+            for (int i = 0; i < seg; i++)
+                for (int j = 0; j < sides; j++)
+                {
+                    int a = i * row + j, b = a + row;
+                    t.Add(a); t.Add(b); t.Add(a + 1);
+                    t.Add(b); t.Add(b + 1); t.Add(a + 1);
+                }
+            var m = new Mesh { name = "CogVR_IrisRim" };
+            m.SetVertices(v); m.SetNormals(n); m.SetTriangles(t, 0);
+            m.RecalculateBounds();
+            return m;
+        }
+
+        private static Mesh Annulus(float inner, float outer, int seg)
+        {
+            var v = new List<Vector3>(); var t = new List<int>();
+            for (int i = 0; i <= seg; i++)
+            {
+                float a = i / (float)seg * Mathf.PI * 2f;
+                var c = new Vector3(Mathf.Cos(a), Mathf.Sin(a), 0f);
+                v.Add(c * inner); v.Add(c * outer);
+            }
+            for (int i = 0; i < seg; i++)
+            {
+                int a = i * 2;
+                t.Add(a); t.Add(a + 2); t.Add(a + 1);
+                t.Add(a + 1); t.Add(a + 2); t.Add(a + 3);
+            }
+            var m = new Mesh { name = "CogVR_IrisMask" };
+            m.SetVertices(v); m.SetTriangles(t, 0);
+            m.RecalculateBounds();
+            return m;
         }
 
         public bool IsPaused => _paused;
@@ -286,9 +408,13 @@ namespace CogVR.VR
             if (!visible) return;
 
             float f = _pauseMs / PauseTimeMs;
-            // Fade out as the blades open the last part of the way (and in as they start closing),
-            // instead of vanishing / appearing at full strength.
-            _fade.SetAlpha(1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.55f, 1f, f)));
+            // The blades slide under the rim and fade over the middle of the opening; the rim
+            // stays until the end and fades last (and the other way round when closing).
+            float bladeAlpha = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.45f, 0.8f, f));
+            _fade.SetAlpha(bladeAlpha);
+            _rimFade.SetAlpha(1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.8f, 1f, f)));
+            // The mask only while blades show: it must never cut into the puzzle once open.
+            if (_mask != null) _mask.enabled = bladeAlpha > 0.01f;
             int n = _blades.Count;
             for (int i = 0; i < n; i++)
             {
@@ -601,6 +727,60 @@ namespace CogVR.VR
         {
             m.SetFloat("_ZWrite", 1f);
             m.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent - 10;
+            // A solid part's texture alpha isn't transparency (the UI atlases keep other data
+            // there), so the fade must come from the colour alone: otherwise a part at 97% shows
+            // mostly see-through and snaps solid at the end of its swing.
+            if (m.HasProperty("_IgnoreTexAlpha"))
+                m.SetFloat("_IgnoreTexAlpha", 1f);                              // CogVR/Unlit
+            else if (m.HasProperty("_BaseMap"))
+            {
+                // URP Lit multiplies the texture alpha in, and the shader option to skip it is a
+                // keyword a Quest build may not include. Give the fading copy the same picture with
+                // its alpha filled in instead.
+                var tex = m.GetTexture("_BaseMap");
+                var solid = OpaqueCopy(tex);
+                if (solid != null)
+                {
+                    m.SetTexture("_BaseMap", solid);
+                    if (m.HasProperty("_MainTex")) m.SetTexture("_MainTex", solid);
+                }
+            }
+        }
+
+        private static readonly Dictionary<Texture, RenderTexture> _opaqueCopies = new Dictionary<Texture, RenderTexture>();
+        private static Material _opaqueBlit;
+
+        /// <summary>The texture with alpha 1 everywhere (made once per texture, on the GPU).</summary>
+        private static Texture OpaqueCopy(Texture src)
+        {
+            if (src == null) return null;
+            if (_opaqueCopies.TryGetValue(src, out var rt) && rt != null && rt.IsCreated()) return rt;
+            if (_opaqueBlit == null)
+            {
+                var shader = Shader.Find("CogVR/Unlit");
+                if (shader == null) return null;
+                _opaqueBlit = new Material(shader) { name = "CogVR_OpaqueBlit" };
+                _opaqueBlit.SetFloat("_IgnoreTexAlpha", 1f);
+                _opaqueBlit.color = Color.white;
+            }
+            var desc = new RenderTextureDescriptor(src.width, src.height, RenderTextureFormat.ARGB32, 0)
+            {
+                sRGB = true,
+                useMipMap = true,
+                autoGenerateMips = true,
+                msaaSamples = 1,
+            };
+            rt = new RenderTexture(desc)
+            {
+                name = src.name + "_Opaque",
+                wrapMode = src.wrapMode,
+                filterMode = src.filterMode,
+                anisoLevel = src.anisoLevel,
+            };
+            rt.Create();
+            Graphics.Blit(src, rt, _opaqueBlit);
+            _opaqueCopies[src] = rt;
+            return rt;
         }
 
         private static void MakeFaded(Target t)

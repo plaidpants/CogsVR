@@ -57,7 +57,12 @@ namespace CogVR.VR
 
                 var line = ray.GetComponent<XRInteractorLineVisual>();
                 if (line != null)
+                {
                     line.snapEndpointIfAvailable = false;
+                    // While something is held, XRI bends the line toward the point that was grabbed;
+                    // keep it a straight ray from the controller instead.
+                    line.lineBendRatio = 1f;
+                }
 
                 if (controller != null)
                     BuildControllerModel(controller.transform, hand == "LeftHand");
