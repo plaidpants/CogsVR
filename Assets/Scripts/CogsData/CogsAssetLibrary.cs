@@ -234,6 +234,9 @@ namespace CogVR.CogsData
             return new Vector3(-1f, 1f, 1f);
         }
 
+        private const float DarkStageMetalScale = 0.75f;
+        private const float DarkStageGlossBoost = 0.1f;
+
         private Material GetOrCreateRuntimePrefabMaterial(RuntimePrefabInfo info)
         {
             if (info == null) return null;
@@ -244,6 +247,15 @@ namespace CogVR.CogsData
                 ? woodMaterial.shader
                 : (Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard"));
             var mat = new Material(lit) { name = info.Name + "_Mat" };
+
+            // The original material's colour and finish (copper pipes, glossy balloons...). The stage
+            // is dark with little to reflect, so strong metal would read dull: trade a little of the
+            // metal for a sharper highlight from the stage light.
+            var col = new Color(info.ColorR, info.ColorG, info.ColorB, 1f);
+            mat.color = col;
+            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", col);
+            if (mat.HasProperty("_Metallic")) mat.SetFloat("_Metallic", info.Metallic * DarkStageMetalScale);
+            if (mat.HasProperty("_Smoothness")) mat.SetFloat("_Smoothness", Mathf.Min(0.92f, info.Smoothness + DarkStageGlossBoost));
 
             Texture2D albedo = FindImportedTexture(info.BaseTexName);
             if (albedo != null)
@@ -857,15 +869,18 @@ namespace CogVR.CogsData
                 }
                 else if (lower.Contains("pipe") || lower.Contains("copper"))
                 {
-                    tint = new Color(0.58f, 0.38f, 0.25f, 1f);
-                    metallic = 0.45f;
-                    smoothness = 0.55f;
+                    // The original's copper (metallic 0.8, smoothness 0.6, grey 0.63), a touch
+                    // glossier and lighter for the dark stage, which has little to reflect.
+                    tint = new Color(0.75f, 0.75f, 0.75f, 1f);
+                    metallic = 0.8f;
+                    smoothness = 0.72f;
                     bumpScale = 0.1f;
                 }
                 else if (lower.Contains("balloon"))
                 {
-                    metallic = 0f;
-                    smoothness = 0.45f;
+                    // The puzzles give balloons a strong, tight highlight (specular 1.0, power 64).
+                    metallic = 0.1f;
+                    smoothness = 0.85f;
                 }
 
                 customMat.color = tint;

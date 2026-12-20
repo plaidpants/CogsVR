@@ -482,7 +482,6 @@ namespace CogVR.Simulation
             {
                 if (!IsSolved) return false;
                 float t = _solvedElapsed;
-                if (t >= 9f) return true;
                 float need = 1.2f;
                 if (_jackTransform != null)
                 {
@@ -497,6 +496,9 @@ namespace CogVR.Simulation
                 }
                 else if (_hasPropeller) need = Mathf.Max(need, 3.5f);
                 if (_hasSpinner) need = Mathf.Max(need, 2.5f);
+                // Never hang (e.g. balloons that can't fill), but never cut a known show short:
+                // the jack-in-the-box tune runs about 18 s before the pop.
+                if (t >= Mathf.Max(9f, need)) return true;
                 return t >= need;
             }
         }

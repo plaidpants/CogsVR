@@ -262,6 +262,10 @@ namespace CogVR.VR
 
         private const int TimeChallengeLimitSec = 30;
         private const int MovesChallengeLimit = 10;
+        // How long a board on its last move gets to show it is solved before "out of moves".
+        private const float OutOfMovesSettleMs = 2500f;
+        private const float OutOfMovesSettleTuneMs = 8000f;   // a tune has to be heard through
+        private float _outOfMovesAt = -1f;
 
         public bool IsRunning { get; private set; }
         public CogsGameMode Mode => _mode;
@@ -579,6 +583,11 @@ namespace CogVR.VR
                 Debug.LogWarning($"[CogVR] Menu button not found: {path}");
                 return null;
             }
+            return ButtonAt(tf, onClick, lockMs, screens);
+        }
+
+        private CogsUiButton ButtonAt(Transform tf, Action<Vector3> onClick, float lockMs, params MenuScreen[] screens)
+        {
             var clickable = _rig.MakeClickable(tf);
             if (clickable != null) clickable.CanInteract = () => CanClick(screens);
             var btn = new CogsUiButton(tf, clickable, Clip("animButtonPush"), Clip("animButtonRelease"));
@@ -620,8 +629,76 @@ namespace CogVR.VR
             return knob;
         }
 
+        // ---- the auto-solver: a Solve row (a copy of the Pause row) on the blank plank above Pause
+
+        // In the Quit box's space: level with the Pause row (its base sits 1.2734 left of the Quit
+        // base), on the upper plank (the music-preview plank's mirror, y +0.67), a little proud of
+        // the plank face so the copy doesn't fight it.
+        private static readonly Vector3 SolveRowPosition = new Vector3(-1.2734f, 0.67f, -0.79f);
+        private static readonly Vector3 SolvePlateSize = new Vector3(1.3f, 0.45f, 0.15f);   // the gold plate, row units
+        private CogsUiButton _solveButton;
+        private TextMeshPro _solveLabel;
+
+        private void BuildSolveRow()
+        {
+            var quit = _rig.Find(PHudQuit);
+            var pauseRow = _rig.Find(PHudPauseButton);
+            var slab = pauseRow != null ? pauseRow.Find("default") : null;
+            var pauseButton = pauseRow != null ? pauseRow.Find("uiButtonPauseBase") : null;
+            var pauseText = pauseRow != null ? pauseRow.Find("textHudPause") : null;
+            if (quit == null || slab == null || pauseButton == null)
+            {
+                Debug.LogWarning("[CogVR] Solve button not built: HUD parts not found.");
+                return;
+            }
+
+            var row = new GameObject("uiMeshHudSolve").transform;
+            row.SetParent(quit, false);
+            row.localPosition = SolveRowPosition;
+            Instantiate(slab.gameObject, row, false).name = "default";
+            var button = Instantiate(pauseButton.gameObject, row, false);
+            button.name = "uiButtonSolveBase";
+            if (pauseText != null)
+            {
+                var text = Instantiate(pauseText.gameObject, row, false);
+                text.name = "textHudSolve";
+                _solveLabel = text.GetComponentInChildren<TextMeshPro>(true);
+                if (_solveLabel != null) _solveLabel.text = "Solve";
+            }
+
+            var round = button.transform.Find("buttonRound") ?? button.transform;
+            // The plate is part of the button too: a box over it, under the button so it shares the
+            // button's glow and press.
+            Transform plateHit = null;
+            if (_solveLabel != null)
+            {
+                plateHit = new GameObject("plateHit").transform;
+                plateHit.SetParent(round, false);
+                plateHit.SetPositionAndRotation(_solveLabel.transform.position, row.rotation);
+                var box = plateHit.gameObject.AddComponent<BoxCollider>();
+                Vector3 ls = plateHit.lossyScale, rs = row.lossyScale;
+                box.size = new Vector3(SolvePlateSize.x * Mathf.Abs(rs.x / ls.x), SolvePlateSize.y * Mathf.Abs(rs.y / ls.y), SolvePlateSize.z * Mathf.Abs(rs.z / ls.z));
+            }
+            _solveButton = ButtonAt(round, _ => ToggleSolver(), 600f, MenuScreen.Hud);
+        }
+
+        /// <summary>Starts the built-in solver on the current board, or stops it if it is running.</summary>
+        private void ToggleSolver()
+        {
+            if (_board == null || _board.IsSolved) return;
+            if (_board.IsAutoSolving) _board.StopAutoSolver();
+            else _board.SolvePuzzleForTesting();
+        }
+
+        private void UpdateSolveLabel()
+        {
+            if (_solveLabel == null || _board == null) return;
+            SetText(_solveLabel, _board.IsAutoSolving ? "Stop" : "Solve");
+        }
+
         private void BuildButtons()
         {
+            BuildSolveRow();   // first, so its copies are made before the originals get their colliders and glow
             // Main menu (front of the menu plate)
             Button(PMenu + "/uiButtonStartBase/buttonRound start", OnStart, MenuScreen.Intro);
             Button(PMenu + "/uiButtonChallengeBase/buttonRound challenge", OnChallenge, MenuScreen.Intro);
@@ -1549,10 +1626,15 @@ namespace CogVR.VR
 
         // ---------------------------------------------------------------- playing
 
+        // Set from BeginLevel until the new board has been built: until then the board still holds
+        // the previous run's time and moves (a challenge retry would fail again at once).
+        private bool _awaitingBoard;
+
         private void BeginLevel(int index)
         {
             _level = index;
             _levelEnding = false;
+            _awaitingBoard = true;
             _pendingResult = null;
             _select.Extro();
             HideDetails();
@@ -1577,6 +1659,7 @@ namespace CogVR.VR
         /// <summary>Called by the game manager once the puzzle is built.</summary>
         public void OnLevelBuilt()
         {
+            _awaitingBoard = false;
             // The puzzle starts behind the closed iris, then comes forward as the iris opens.
             StageBoardBehindIris();
             RevealBoard();
@@ -1871,6 +1954,7 @@ namespace CogVR.VR
 
         private void OnPause()
         {
+            if (_board != null && _board.IsAutoSolving) _board.StopAutoSolver();
             At(100, () =>
             {
                 PlayPauseAnims(true);
@@ -1958,7 +2042,7 @@ namespace CogVR.VR
                     if (_mode == CogsGameMode.Basic)
                         ShowDebrief(e, moves, elapsedSeconds, prevDone, prevTime, prevMoves, solverUsed);
                     else
-                        ShowChallengeSuccess();
+                        ShowChallengeSuccess(solverUsed);
                 });
             };
         }
@@ -2004,7 +2088,7 @@ namespace CogVR.VR
             if (_texts.TryGetValue("textDebriefContinue", out var cont))
                 foreach (var t in cont) if (t != null) t.transform.localPosition = new Vector3(0.26f, tripleGold ? -2.6f : -1.5f, -1.61f);
             SetTextsActive("textDebriefMasterMechanic", tripleGold);
-            SetTexts("textDebriefSolution", solverUsed ? "Auto-solver used" : Str("strSolutionFound"));
+            SetTexts("textDebriefSolution", solverUsed ? "Solver" : Str("strSolutionFound"));
 
             _debrief.Intro();
             Sfx("frameSuccessIntro");
@@ -2033,8 +2117,19 @@ namespace CogVR.VR
             return delay + 750f;
         }
 
-        private void ShowChallengeSuccess()
+        private void ShowChallengeSuccess(bool solverUsed)
         {
+            // The gold award cog and stars only for a challenge won by the player (a solver run
+            // isn't recorded, so it doesn't show them either).
+            var panel = _rig.Find(PSuccess);
+            if (panel != null)
+            {
+                foreach (string part in new[] { "award", "star 0", "star 1", "star 2" })
+                {
+                    var tf = panel.Find(part);
+                    if (tf != null) tf.gameObject.SetActive(!solverUsed);
+                }
+            }
             HideDetails();
             HudExtro();
             _success.Intro();
@@ -2127,8 +2222,11 @@ namespace CogVR.VR
                 show();
             }
 
-            if ((_screen == MenuScreen.Hud || _screen == MenuScreen.Pause) && _board != null && !_levelEnding)
+            if ((_screen == MenuScreen.Hud || _screen == MenuScreen.Pause) && _board != null && !_levelEnding && !_awaitingBoard)
+            {
                 UpdateHud();
+                UpdateSolveLabel();
+            }
         }
 
         private void UpdateHud()
@@ -2150,13 +2248,23 @@ namespace CogVR.VR
             if (_mode == CogsGameMode.Time)
             {
                 SetClockHand(t / TimeChallengeLimitSec, smooth: false);
-                if (t >= TimeChallengeLimitSec && !_board.IsSolved) ChallengeFailed();
+                if (t >= TimeChallengeLimitSec && !_board.IsSolved && !_board.WasSolverUsed) ChallengeFailed();
             }
             else
             {
                 int limit = hasTune ? MovesChallengeLimit + 1 : MovesChallengeLimit;
                 SetClockHand((float)moves / MovesChallengeLimit, smooth: true);
-                if (moves >= limit && !_board.IsSolved) ChallengeFailed();
+                // The last allowed move may be the solving one: the gears and chimes need a moment
+                // to show it, so only fail once the machine has had time to settle (or at once if
+                // another move is made). Solver runs aren't recorded, so they never fail.
+                if (_board.IsSolved || _board.WasSolverUsed) _outOfMovesAt = -1f;
+                else if (moves > limit) ChallengeFailed();
+                else if (moves == limit)
+                {
+                    if (_outOfMovesAt < 0f) _outOfMovesAt = _clock;
+                    if (_clock - _outOfMovesAt >= (hasTune ? OutOfMovesSettleTuneMs : OutOfMovesSettleMs)) ChallengeFailed();
+                }
+                else _outOfMovesAt = -1f;
             }
         }
 
@@ -2180,6 +2288,7 @@ namespace CogVR.VR
         {
             var e = LevelAt(_level);
             _clockTurn = 0f;
+            _outOfMovesAt = -1f;
             if (_clockHand != null) _clockHand.localRotation = Quaternion.identity;
             _awardTimeLevel = 0;
             _awardMovesLevel = 0;

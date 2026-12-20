@@ -377,12 +377,14 @@ namespace CogVR.Simulation
             }
         }
 
+        private const float DeflatedBalloonScale = 0.4f;
+
         public void RegisterBalloonPart(Transform part)
         {
             if (part != null)
             {
                 _balloonParts.Add((part, part.localScale));
-                part.localScale = Vector3.Scale(part.localScale, new Vector3(0.35f, 0.35f, 0.50f));
+                part.localScale = part.localScale * DeflatedBalloonScale;   // round when deflated
             }
         }
 
@@ -466,8 +468,10 @@ namespace CogVR.Simulation
             {
                 float target = IsPressurized ? 1f : 0f;
                 _balloonInflation = Mathf.MoveTowards(_balloonInflation, target, Time.deltaTime * 2.2f);
-                float sxy = Mathf.Lerp(0.35f, 1.0f, _balloonInflation) + Mathf.Sin(_balloonInflation * Mathf.PI) * 0.08f;
-                float sz = Mathf.Lerp(0.50f, 1.0f, _balloonInflation);
+                // Uniform size, so a deflated balloon is a small round one; it bulges a little
+                // sideways on the way up.
+                float sz = Mathf.Lerp(DeflatedBalloonScale, 1.0f, _balloonInflation);
+                float sxy = sz + Mathf.Sin(_balloonInflation * Mathf.PI) * 0.08f;
                 foreach (var (tf, baseScale) in _balloonParts)
                 {
                     if (tf != null)
