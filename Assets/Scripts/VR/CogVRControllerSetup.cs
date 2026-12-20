@@ -51,7 +51,7 @@ namespace CogVR.VR
                 // Until the aim pose arrives (or on runtimes without one), sit on the controller.
                 aim.transform.position = ray.transform.position;
                 aim.transform.rotation = ray.transform.rotation;
-                aim.AddComponent<AimFallback>().Init(ray.transform, posAction);
+                aim.AddComponent<AimFallback>().Init(ray.transform, posAction, rotAction);
 
                 ray.rayOriginTransform = aim.transform;
 
@@ -146,12 +146,20 @@ namespace CogVR.VR
         private sealed class AimFallback : MonoBehaviour
         {
             private Transform _controller;
-            private InputAction _pos;
+            private InputAction _pos, _rot;
 
-            public void Init(Transform controller, InputAction pos)
+            public void Init(Transform controller, InputAction pos, InputAction rot)
             {
                 _controller = controller;
                 _pos = pos;
+                _rot = rot;
+            }
+
+            private void OnDestroy()
+            {
+                // The aim actions were made for this origin; let them go with it.
+                _pos?.Dispose();
+                _rot?.Dispose();
             }
 
             private void LateUpdate()

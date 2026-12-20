@@ -179,6 +179,16 @@ namespace CogVR.Simulation
                 CogsAssetLibrary.Instance.OnAssetsLoaded += RefreshAudioClipsFromLibrary;
         }
 
+        /// <summary>True while the unsolved machine is paused or held: gears don't turn (TileInstance).</summary>
+        public static bool MachineFrozen { get; private set; }
+
+        private void OnDisable()
+        {
+            // A disabled board loses its coroutines: stop the solver properly so it can't stay "running".
+            if (_solveCoroutine != null || _solveCts != null) StopAutoSolver();
+            MachineFrozen = false;
+        }
+
         private void OnDestroy()
         {
             StopAutoSolver();
@@ -248,9 +258,12 @@ namespace CogVR.Simulation
             if (_musicSource != null)
                 _musicSource.volume = Mathf.Clamp01(MusicBaseVolume * MusicVolumeScale);
 
-            if (CurrentPuzzle != null && !IsSolved)
+            // Paused (Quest system menu) or held behind the iris: the machine stands still, so
+            // no chime rings behind the closed iris and nothing can finish while paused.
+            MachineFrozen = CurrentPuzzle != null && !IsSolved && (ClockPaused || ClockHeld);
+            if (CurrentPuzzle != null && !IsSolved && !MachineFrozen)
             {
-                if (!ClockPaused && !ClockHeld) ElapsedTime += Time.deltaTime;
+                ElapsedTime += Time.deltaTime;
                 UpdateHammerStrikes();
                 CheckFinishConditions(_lastLeakCount);
             }

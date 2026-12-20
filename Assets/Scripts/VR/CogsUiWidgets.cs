@@ -750,6 +750,15 @@ namespace CogVR.VR
         private static readonly Dictionary<Texture, RenderTexture> _opaqueCopies = new Dictionary<Texture, RenderTexture>();
         private static Material _opaqueBlit;
 
+        // Static caches outlive a Play session when the Editor skips the domain reload.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetOpaqueCopies()
+        {
+            foreach (var rt in _opaqueCopies.Values) if (rt != null) { rt.Release(); UnityEngine.Object.Destroy(rt); }
+            _opaqueCopies.Clear();
+            _opaqueBlit = null;
+        }
+
         /// <summary>The texture with alpha 1 everywhere (made once per texture, on the GPU).</summary>
         private static Texture OpaqueCopy(Texture src)
         {

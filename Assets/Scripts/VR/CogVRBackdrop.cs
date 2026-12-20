@@ -114,7 +114,7 @@ namespace CogVR.VR
                 _level = Mathf.MoveTowards(_level, 1f, dt / FadeSeconds);
             }
             float k = _level * Brightness;
-            _mat.color = new Color(k, k, k, 1f);
+            if (!Mathf.Approximately(_mat.color.r, k)) _mat.color = new Color(k, k, k, 1f);
         }
 
         private void OnDestroy()

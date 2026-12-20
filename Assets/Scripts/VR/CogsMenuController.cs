@@ -449,6 +449,7 @@ namespace CogVR.VR
         {
             _stickL?.Dispose();
             _stickR?.Dispose();
+            _scroller?.Dispose();
         }
 
         // ---- the half gear at the foot of the timer tower, completed for VR

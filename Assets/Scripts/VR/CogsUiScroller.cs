@@ -13,6 +13,16 @@ namespace CogVR.VR
     /// </summary>
     public class CogsUiScroller
     {
+        /// <summary>Releases the render texture, materials, meshes and the off-stage studio.</summary>
+        public void Dispose()
+        {
+            if (_rt != null) { _rt.Release(); UnityEngine.Object.Destroy(_rt); }
+            foreach (var m in new[] { _quadMat, _highlightMat, _symbolMat }) if (m != null) UnityEngine.Object.Destroy(m);
+            if (_highlightMesh != null) UnityEngine.Object.Destroy(_highlightMesh);
+            if (_symbolMesh != null) UnityEngine.Object.Destroy(_symbolMesh);
+            if (_studio != null) UnityEngine.Object.Destroy(_studio.gameObject);
+        }
+
         private const int TexWidth = 512;
         private const int LineHeight = 48;
         private const int FirstLine = 40;       // top padding before line 0

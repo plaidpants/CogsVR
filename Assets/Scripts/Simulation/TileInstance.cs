@@ -422,7 +422,7 @@ namespace CogVR.Simulation
 
             if (HasGear)
             {
-                if (Mathf.Abs(CurrentAngularSpeed) > 0.001f)
+                if (Mathf.Abs(CurrentAngularSpeed) > 0.001f && !PuzzleBoard.MachineFrozen)
                     GearPhaseRad += CurrentAngularSpeed * Time.deltaTime;
 
                 // Positive angular speed spins clockwise (+phaseDeg around +Y), pushing the hammer lever tail away from the bell

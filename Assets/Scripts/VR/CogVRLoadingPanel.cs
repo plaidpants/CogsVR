@@ -75,6 +75,7 @@ namespace CogVR.VR
             {
                 var mat = new Material(shader) { color = color };
                 go.GetComponent<MeshRenderer>().sharedMaterial = mat;
+                _mats.Add(mat);
             }
             return go.transform;
         }
@@ -107,6 +108,13 @@ namespace CogVR.VR
             _back.gameObject.SetActive(false);
             _fill.gameObject.SetActive(false);
             _percent.text = string.Empty;
+        }
+
+        private readonly System.Collections.Generic.List<Material> _mats = new System.Collections.Generic.List<Material>();
+
+        private void OnDestroy()
+        {
+            foreach (var m in _mats) if (m != null) Destroy(m);
         }
 
         public void Finish()
