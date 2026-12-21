@@ -62,7 +62,22 @@ namespace CogVR.VR
         private void LateUpdate()
         {
             bool want = (isHovered || ExternallyHovered) && (CanInteract == null || CanInteract());
-            if (want != _glowing) SetGlow(want);
+            if (want != _glowing)
+            {
+                SetGlow(want);
+                if (want) Tick();
+            }
+        }
+
+        /// <summary>
+        /// A short haptic tick on the controller pointing at the control, as it lights up (only
+        /// controls that can be pushed right now glow, so disabled ones and the puzzle stay quiet).
+        /// </summary>
+        private void Tick()
+        {
+            foreach (var interactor in interactorsHovering)
+                if (interactor is XRBaseControllerInteractor controller)
+                    CogVRControllerSetup.Pulse(controller, 0.3f, 0.04f);
         }
 
         protected override void OnDisable()

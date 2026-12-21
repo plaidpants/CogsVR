@@ -37,10 +37,26 @@ namespace CogVR.VR
             // Very dim ambient and reflections, so unlit corners fall into darkness.
             RenderSettings.ambientMode = AmbientMode.Flat;
             RenderSettings.ambientLight = Ambient;
+            var dim = MakeDimReflection();
             RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
-            RenderSettings.customReflectionTexture = MakeDimReflection();
+            RenderSettings.customReflectionTexture = dim;
             RenderSettings.reflectionIntensity = 1f;
             DynamicGI.UpdateEnvironment();
+
+            // The scene has no baked lighting data, so on the headset glossy metal kept
+            // reflecting Unity's built-in default sky regardless (the grey-blue edge glow the
+            // original's players complained about). A reflection probe over the whole stage
+            // overrides the default for everything inside it.
+            var probeGo = new GameObject("CogVR Stage Reflection");
+            probeGo.transform.position = StageCentre;
+            var probe = probeGo.AddComponent<ReflectionProbe>();
+            probe.mode = ReflectionProbeMode.Custom;
+            probe.customBakedTexture = dim;
+            probe.size = new Vector3(1000f, 1000f, 1000f);
+            probe.boxProjection = false;
+            probe.blendDistance = 0f;
+            probe.importance = 100;
+            probe.intensity = 1f;
 
             // The scene's sun goes out; one spotlight lights the stage.
             foreach (var light in Object.FindObjectsOfType<Light>(true))

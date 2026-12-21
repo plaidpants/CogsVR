@@ -1,0 +1,30 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 8623233e955b7f146a6eeeed42647beb, type: 3}
+  m_Name: CogVRControllerModels
+  m_EditorClassIdentifier: 
+  quest2Left: {fileID: 100016, guid: 8b83018900d13bb4f8e0ad895cb004e5, type: 3}
+  quest2Right: {fileID: 100018, guid: 25b5eb0761edb6346b0b3444af76b55e, type: 3}
+  touchPlusLeft: {fileID: 919132149155446097, guid: 2b1aaafc31655024394d83dc00911c1c, type: 3}
+  touchPlusRight: {fileID: 919132149155446097, guid: deed68a7fd2e9234899298cf80fae7ad, type: 3}
+  touchProLeft: {fileID: 919132149155446097, guid: 2b9768cc0be08784b91b7da60696ba29, type: 3}
+  touchProRight: {fileID: 919132149155446097, guid: c933168a9a0f1e04bb793786b96e2f4b, type: 3}
+  quest1Left: {fileID: 100000, guid: 32fbc8bcebb64584da5868aeeb086cda, type: 3}
+  quest1Right: {fileID: 100000, guid: 37ba10a26a648144fa2390c8adfb2c8a, type: 3}
+  quest2LeftAnim: {fileID: 9100000, guid: 4a8e946ed663e4a4db0f537e2965635d, type: 2}
+  quest2RightAnim: {fileID: 9100000, guid: 62a9d09916ac8bf4ba30ba4803d3503a, type: 2}
+  touchPlusLeftAnim: {fileID: 9100000, guid: 12e0d551f2089fc4380c1368a69a3512, type: 2}
+  touchPlusRightAnim: {fileID: 9100000, guid: fc948f57db734e74094dc532bdbbc3e8, type: 2}
+  touchProLeftAnim: {fileID: 9100000, guid: adee424ac9576984da6cd4c044c80118, type: 2}
+  touchProRightAnim: {fileID: 9100000, guid: 4da77ccaa334a3e45961430811956356, type: 2}
+  quest1LeftAnim: {fileID: 9100000, guid: 92dd1ff21e711dc4b8b57eb39ab807ac, type: 2}
+  quest1RightAnim: {fileID: 9100000, guid: 3f974d61f39a79c408d54b32f31f186c, type: 2}

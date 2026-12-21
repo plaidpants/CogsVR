@@ -18,6 +18,8 @@ namespace CogVR.VR
         [SerializeField] private bool autoPlayLevels;
         [Tooltip("Show the Solve button (built-in solver) on the timer tower.")]
         [SerializeField] private bool showSolveButton = true;
+        [Tooltip("Which controller model to show. Auto matches the headset; pick one to try controllers you don't have (can be changed while playing).")]
+        [SerializeField] private CogVRControllerModel controllerModel = CogVRControllerModel.Auto;
         public bool ShowSolveButton => showSolveButton;
         public bool SolverRunsCount => solverRunsCount;
         public bool AutoPlayLevels => autoPlayLevels;
@@ -55,9 +57,15 @@ namespace CogVR.VR
 
         private void Awake()
         {
+            CogVRControllerSkin.Override = controllerModel;
             Application.runInBackground = true;
             _uiAudioSource = gameObject.AddComponent<AudioSource>();
             _uiAudioSource.spatialBlend = 0f;
+        }
+
+        private void OnValidate()
+        {
+            if (Application.isPlaying) CogVRControllerSkin.Override = controllerModel;
         }
 
         private void Start()

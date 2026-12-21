@@ -29,6 +29,12 @@ repository or its releases. Players supply their own copy of `Cogs_Data`.
 
 **Note on `classdata.bytes`:** this is `uncompressed.tpk` from the [AssetRipper/Tpk](https://github.com/AssetRipper/Tpk) `type_tree_tpk` workflow (`https://nightly.link/AssetRipper/Tpk/workflows/type_tree_tpk/master/uncompressed_file.zip`), renamed to `classdata.bytes` for Unity `Resources` loading. It describes Unity's own serialization formats and contains no *Cogs* data.
 
+**Meta XR Core SDK** (`com.meta.xr.sdk.core` 201.0.0, from Meta's package registry; not stored in this
+repository): the controller models (Quest 2, Quest 3/3S Touch Plus, Quest Pro Touch Pro, Quest) are
+taken from it and drawn with *Cogs* textures from the player's own `Cogs_Data`. Copyright (c) Meta
+Platforms, Inc. and affiliates. Used under the Oculus SDK License Agreement,
+https://developers.meta.com/horizon/licenses/oculussdk/.
+
 ---
 
 ## MIT License (applies to every component above marked MIT, with its copyright line)
