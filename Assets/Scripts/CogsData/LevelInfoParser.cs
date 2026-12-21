@@ -56,12 +56,12 @@ namespace CogVR.CogsData
                 {
                     Id = id,
                     StarsRequired = ReadIntOrDefault(content, ref index),
-                    MoveGold = ReadIntOrDefault(content, ref index),
-                    MoveSilver = ReadIntOrDefault(content, ref index),
-                    MoveBronze = ReadIntOrDefault(content, ref index),
                     TimeGold = ReadIntOrDefault(content, ref index),
                     TimeSilver = ReadIntOrDefault(content, ref index),
                     TimeBronze = ReadIntOrDefault(content, ref index),
+                    MoveGold = ReadIntOrDefault(content, ref index),
+                    MoveSilver = ReadIntOrDefault(content, ref index),
+                    MoveBronze = ReadIntOrDefault(content, ref index),
                     PuzzlePath = ReadQuotedString(content, ref index),
                     Title = ReadQuotedString(content, ref index),
                     HintText = ReadQuotedString(content, ref index)

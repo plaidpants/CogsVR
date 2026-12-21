@@ -864,6 +864,7 @@ namespace CogVR.Simulation
             public Dictionary<int, TileInstance> SlotOccupants;
             public int[] TileSlots;                 // CurrentSlot of AllTiles[i] at the moment of the copy
             public List<TuneRequirement> TuneReqs;
+            public ScrambleKind ScrambleMode;
         }
 
         private SolverSnapshot TakeSolverSnapshot()
@@ -879,6 +880,7 @@ namespace CogVR.Simulation
                 SlotOccupants = new Dictionary<int, TileInstance>(_slotOccupants),
                 TileSlots = slots,
                 TuneReqs = BuildTuneRequirements(),
+                ScrambleMode = ScrambleChoice,
             };
         }
 
@@ -1387,6 +1389,8 @@ namespace CogVR.Simulation
             if (dynReqs.Count > 0)
             {
                 var dynHammers = allHammers.Where(h => h.node.DynamicChimeSlot >= 0).ToList();
+                Dictionary<TuneRequirement, (int slot, int pSrc, float pAng)> bestMatched = null;
+                int bestPosMatches = -1;
                 for (float tRef = -1000f; tRef < 3000f; tRef += 20f)
                 {
                     var used = new HashSet<HammerNode>();
@@ -1412,13 +1416,28 @@ namespace CogVR.Simulation
                     }
                     if (allOk)
                     {
+                        int posMatches = 0;
                         foreach (var kv in matched)
                         {
-                            kv.Key.TargetDynamicSlot = kv.Value.slot;
-                            kv.Key.PowerSourceSlot = kv.Value.pSrc;
-                            kv.Key.PowerAngle = kv.Value.pAng;
+                            if (kv.Key.ChimeTile >= 0 && kv.Key.ChimeTile < CurrentPuzzle.Tiles.Count &&
+                                CurrentPuzzle.Tiles[kv.Key.ChimeTile].Position == kv.Value.slot)
+                                posMatches++;
                         }
-                        break;
+                        if (posMatches > bestPosMatches)
+                        {
+                            bestPosMatches = posMatches;
+                            bestMatched = matched;
+                            if (posMatches == dynReqs.Count) break;
+                        }
+                    }
+                }
+                if (bestMatched != null)
+                {
+                    foreach (var kv in bestMatched)
+                    {
+                        kv.Key.TargetDynamicSlot = kv.Value.slot;
+                        kv.Key.PowerSourceSlot = kv.Value.pSrc;
+                        kv.Key.PowerAngle = kv.Value.pAng;
                     }
                 }
             }
@@ -2151,7 +2170,60 @@ namespace CogVR.Simulation
             if (EvaluateBoard(startBoard, out int score0, out int locH0))
                 return new List<(TileInstance, SlideDirection)>();
 
-            // Connected-Component Decomposition + Bidirectional Meet-in-the-Middle + Sequential Leaf-Peeling Router for multi-face & 40+ tile puzzles
+            // Precompute outgoing edges (inverse of incomingMoves) and collinear multi-tile push/pull rays
+            var outgoingAll = new List<(int dst, SlideDirection dir)>[m];
+            for (int c = 0; c < m; c++) outgoingAll[c] = new List<(int, SlideDirection)>();
+            for (int dst = 0; dst < m; dst++)
+                foreach (var (src, dir) in incomingMoves[dst])
+                    outgoingAll[src].Add((dst, dir));
+
+            var pushRays = new List<(SlideDirection dir, int[] ray)>[m];
+            var pullRays = new List<(SlideDirection dir, int[] ray)>[m];
+            for (int ec = 0; ec < m; ec++)
+            {
+                pushRays[ec] = new List<(SlideDirection, int[])>();
+                foreach (var inc in incomingMoves[ec])
+                {
+                    var dir = inc.dir;
+                    var ray = new List<int>();
+                    var seenRay = new HashSet<int> { ec };
+                    int cur = ec;
+                    while (true)
+                    {
+                        int prev = -1;
+                        foreach (var pInc in incomingMoves[cur])
+                            if (pInc.dir == dir) { prev = pInc.src; break; }
+                        if (prev < 0 || !seenRay.Add(prev)) break;
+                        ray.Add(prev);
+                        cur = prev;
+                    }
+                    if (ray.Count > 0)
+                        pushRays[ec].Add((dir, ray.ToArray()));
+                }
+
+                pullRays[ec] = new List<(SlideDirection, int[])>();
+                foreach (var outE in outgoingAll[ec])
+                {
+                    var dir = outE.dir;
+                    var ray = new List<int>();
+                    var seenRay = new HashSet<int> { ec };
+                    int cur = ec;
+                    while (true)
+                    {
+                        int nxt = -1;
+                        foreach (var nOut in outgoingAll[cur])
+                            if (nOut.dir == dir) { nxt = nOut.dst; break; }
+                        if (nxt < 0 || !seenRay.Add(nxt)) break;
+                        ray.Add(nxt);
+                        cur = nxt;
+                    }
+                    if (ray.Count > 0)
+                        pullRays[ec].Add((dir, ray.ToArray()));
+                }
+            }
+
+            List<(TileInstance, SlideDirection)> compFallbackSol = null;
+            // Connected-Component Decomposition + Multi-Tile Bidirectional Meet-in-the-Middle + Sequential Leaf-Peeling Router
             if (verifiedGoalBoard != null)
             {
                 EvaluateBoard(verifiedGoalBoard, out _, out _);
@@ -2270,6 +2342,7 @@ namespace CogVR.Simulation
                             int hit = -1;
                             while (hp.Count > 0 && sList.Count < budget && hit < 0)
                             {
+                                if (ct.IsCancellationRequested) return false;
                                 int curI = HPop();
                                 var cb = sList[curI];
                                 int cg = gList[curI];
@@ -2277,21 +2350,27 @@ namespace CogVR.Simulation
                                 {
                                     int ec = comp[ci];
                                     if (locked[ec] || cb[ec] != -1) continue;
-                                    foreach (var (sc, dir) in incomingMoves[ec])
+                                    foreach (var (dir, ray) in pushRays[ec])
                                     {
-                                        if (locked[sc] || cb[sc] < 0) continue;
-                                        var nb = (sbyte[])cb.Clone();
-                                        nb[ec] = cb[sc];
-                                        nb[sc] = -1;
-                                        if (!vis.Add(HashComp(nb))) continue;
-                                        int ni = sList.Count;
-                                        sList.Add(nb);
-                                        pList.Add(curI);
-                                        mTid.Add(cb[sc]);
-                                        mDir.Add(dir);
-                                        gList.Add(cg + 1);
-                                        if (isGoalFn(nb)) { hit = ni; break; }
-                                        HPush((cg + 1) + hFn(nb) * weight, ni);
+                                        for (int len = 1; len <= ray.Length; len++)
+                                        {
+                                            int far = ray[len - 1];
+                                            if (locked[far] || cb[far] < 0) break;
+                                            var nb = (sbyte[])cb.Clone();
+                                            nb[ec] = cb[ray[0]];
+                                            for (int k = 1; k < len; k++) nb[ray[k - 1]] = cb[ray[k]];
+                                            nb[far] = -1;
+                                            if (!vis.Add(HashComp(nb))) continue;
+                                            int ni = sList.Count;
+                                            sList.Add(nb);
+                                            pList.Add(curI);
+                                            mTid.Add(cb[far]);
+                                            mDir.Add(dir);
+                                            gList.Add(cg + 1);
+                                            if (isGoalFn(nb)) { hit = ni; break; }
+                                            HPush((cg + 1) + hFn(nb) * weight, ni);
+                                        }
+                                        if (hit >= 0) break;
                                     }
                                 }
                             }
@@ -2341,9 +2420,9 @@ namespace CogVR.Simulation
                                     }
                                     return h;
                                 },
-                                4, 15000);
+                                1, 30000);
 
-                            // Bidirectional Meet-in-the-Middle fallback for high-diameter 14-slot Figure-8 faces (e.g. End Credits)
+                            // Multi-Tile Bidirectional Meet-in-the-Middle fallback for high-diameter faces (e.g. End Credits)
                             if (!solvedDirect)
                             {
                                 var outgoing = new List<(int dst, SlideDirection dir)>[m];
@@ -2367,10 +2446,21 @@ namespace CogVR.Simulation
                                     return h;
                                 }
 
+                                bool CompEssentialMet(sbyte[] b)
+                                {
+                                    for (int ci = 0; ci < comp.Count; ci++)
+                                    {
+                                        int s = comp[ci];
+                                        if (!isEssentialSlot[s]) continue;
+                                        byte curCls = b[s] < 0 ? (byte)0 : tileClass[b[s]];
+                                        if (curCls != goalClsAtSlot[s]) return false;
+                                    }
+                                    return true;
+                                }
+
                                 var fStates = new List<sbyte[]> { (sbyte[])workingBoard.Clone() };
                                 var fPar = new List<int> { -1 };
-                                var fFrom = new List<int> { -1 };
-                                var fTo = new List<int> { -1 };
+                                var fPushSlot = new List<int> { -1 };
                                 var fDir = new List<SlideDirection> { SlideDirection.Left };
                                 var fMap = new Dictionary<ulong, int>();
                                 ulong hStart = HashExactComp(workingBoard);
@@ -2380,8 +2470,7 @@ namespace CogVR.Simulation
                                 foreach (int s in comp) bGoalInit[s] = verifiedGoalBoard[s];
                                 var bStates = new List<sbyte[]> { bGoalInit };
                                 var bPar = new List<int> { -1 };
-                                var bFwdFrom = new List<int> { -1 };
-                                var bFwdTo = new List<int> { -1 };
+                                var bFwdPushSlot = new List<int> { -1 };
                                 var bFwdDir = new List<SlideDirection> { SlideDirection.Left };
                                 var bMap = new Dictionary<ulong, int>();
                                 ulong hGoal = HashExactComp(bGoalInit);
@@ -2389,30 +2478,39 @@ namespace CogVR.Simulation
 
                                 int meetF = hStart == hGoal ? 0 : -1;
                                 int meetB = hStart == hGoal ? 0 : -1;
+                                int essHitF = -1;
                                 int fHead = 0, bHead = 0;
 
-                                while (meetF < 0 && fHead < fStates.Count && bHead < bStates.Count && (fStates.Count + bStates.Count) < 160000)
+                                while (meetF < 0 && essHitF < 0 && fHead < fStates.Count && bHead < bStates.Count && (fStates.Count + bStates.Count) < 160000)
                                 {
+                                    if (ct.IsCancellationRequested) return null;
                                     if (fStates.Count - fHead <= bStates.Count - bHead)
                                     {
                                         var cb = fStates[fHead];
                                         int curI = fHead++;
-                                        for (int ci = 0; ci < comp.Count && meetF < 0; ci++)
+                                        for (int ci = 0; ci < comp.Count && meetF < 0 && essHitF < 0; ci++)
                                         {
                                             int ec = comp[ci];
                                             if (cb[ec] != -1) continue;
-                                            foreach (var (sc, dir) in incomingMoves[ec])
+                                            foreach (var (dir, ray) in pushRays[ec])
                                             {
-                                                if (locked[sc] || cb[sc] < 0) continue;
-                                                var nb = (sbyte[])cb.Clone();
-                                                nb[ec] = cb[sc];
-                                                nb[sc] = -1;
-                                                ulong nh = HashExactComp(nb);
-                                                if (fMap.ContainsKey(nh)) continue;
-                                                int ni = fStates.Count;
-                                                fStates.Add(nb); fPar.Add(curI); fFrom.Add(sc); fTo.Add(ec); fDir.Add(dir);
-                                                fMap[nh] = ni;
-                                                if (bMap.TryGetValue(nh, out int bi)) { meetF = ni; meetB = bi; break; }
+                                                for (int len = 1; len <= ray.Length; len++)
+                                                {
+                                                    int far = ray[len - 1];
+                                                    if (locked[far] || cb[far] < 0) break;
+                                                    var nb = (sbyte[])cb.Clone();
+                                                    nb[ec] = cb[ray[0]];
+                                                    for (int k = 1; k < len; k++) nb[ray[k - 1]] = cb[ray[k]];
+                                                    nb[far] = -1;
+                                                    ulong nh = HashExactComp(nb);
+                                                    if (fMap.ContainsKey(nh)) continue;
+                                                    int ni = fStates.Count;
+                                                    fStates.Add(nb); fPar.Add(curI); fPushSlot.Add(far); fDir.Add(dir);
+                                                    fMap[nh] = ni;
+                                                    if (CompEssentialMet(nb)) { essHitF = ni; break; }
+                                                    if (bMap.TryGetValue(nh, out int bi)) { meetF = ni; meetB = bi; break; }
+                                                }
+                                                if (meetF >= 0 || essHitF >= 0) break;
                                             }
                                         }
                                     }
@@ -2424,44 +2522,64 @@ namespace CogVR.Simulation
                                         {
                                             int emptyS = comp[ci];
                                             if (cb[emptyS] != -1) continue;
-                                            foreach (var (occS, dir) in outgoing[emptyS])
+                                            foreach (var (dir, ray) in pullRays[emptyS])
                                             {
-                                                if (locked[occS] || cb[occS] < 0) continue;
-                                                var prevB = (sbyte[])cb.Clone();
-                                                prevB[emptyS] = cb[occS];
-                                                prevB[occS] = -1;
-                                                ulong nh = HashExactComp(prevB);
-                                                if (bMap.ContainsKey(nh)) continue;
-                                                int ni = bStates.Count;
-                                                bStates.Add(prevB); bPar.Add(curI); bFwdFrom.Add(emptyS); bFwdTo.Add(occS); bFwdDir.Add(dir);
-                                                bMap[nh] = ni;
-                                                if (fMap.TryGetValue(nh, out int fi)) { meetF = fi; meetB = ni; break; }
+                                                for (int len = 1; len <= ray.Length; len++)
+                                                {
+                                                    int far = ray[len - 1];
+                                                    if (locked[far] || cb[far] < 0) break;
+                                                    var prevB = (sbyte[])cb.Clone();
+                                                    prevB[emptyS] = cb[ray[0]];
+                                                    for (int k = 1; k < len; k++) prevB[ray[k - 1]] = cb[ray[k]];
+                                                    prevB[far] = -1;
+                                                    ulong nh = HashExactComp(prevB);
+                                                    if (bMap.ContainsKey(nh)) continue;
+                                                    int ni = bStates.Count;
+                                                    bStates.Add(prevB); bPar.Add(curI); bFwdPushSlot.Add(emptyS); bFwdDir.Add(dir);
+                                                    bMap[nh] = ni;
+                                                    if (fMap.TryGetValue(nh, out int fi)) { meetF = fi; meetB = ni; break; }
+                                                }
+                                                if (meetF >= 0) break;
                                             }
                                         }
                                     }
                                 }
 
+                                if (essHitF >= 0) { meetF = essHitF; meetB = 0; }
                                 if (meetF >= 0)
                                 {
+                                    void ApplyCompPush(int pushSlot, SlideDirection dir)
+                                    {
+                                        sbyte pushedTid = workingBoard[pushSlot];
+                                        totalMoves.Add((movableTiles[pushedTid], dir));
+                                        var chain = new List<int> { pushSlot };
+                                        int cur = pushSlot;
+                                        while (true)
+                                        {
+                                            int nxt = -1;
+                                            foreach (var o in outgoing[cur]) if (o.dir == dir) { nxt = o.dst; break; }
+                                            if (nxt < 0) break;
+                                            if (workingBoard[nxt] == -1)
+                                            {
+                                                for (int k = chain.Count - 1; k >= 0; k--)
+                                                {
+                                                    int fromS = chain[k];
+                                                    int toS = (k == chain.Count - 1) ? nxt : chain[k + 1];
+                                                    workingBoard[toS] = workingBoard[fromS];
+                                                    workingBoard[fromS] = -1;
+                                                }
+                                                break;
+                                            }
+                                            chain.Add(nxt);
+                                            cur = nxt;
+                                        }
+                                    }
+
                                     var fwdChain = new List<int>();
                                     for (int cur = meetF; cur > 0; cur = fPar[cur]) fwdChain.Add(cur);
                                     fwdChain.Reverse();
-                                    foreach (int step in fwdChain)
-                                    {
-                                        int fs = fFrom[step], ts = fTo[step];
-                                        sbyte movingTid = workingBoard[fs];
-                                        totalMoves.Add((movableTiles[movingTid], fDir[step]));
-                                        workingBoard[ts] = movingTid;
-                                        workingBoard[fs] = -1;
-                                    }
-                                    for (int cur = meetB; cur > 0; cur = bPar[cur])
-                                    {
-                                        int fs = bFwdFrom[cur], ts = bFwdTo[cur];
-                                        sbyte movingTid = workingBoard[fs];
-                                        totalMoves.Add((movableTiles[movingTid], bFwdDir[cur]));
-                                        workingBoard[ts] = movingTid;
-                                        workingBoard[fs] = -1;
-                                    }
+                                    foreach (int step in fwdChain) ApplyCompPush(fPushSlot[step], fDir[step]);
+                                    for (int cur = meetB; cur > 0; cur = bPar[cur]) ApplyCompPush(bFwdPushSlot[cur], bFwdDir[cur]);
                                     solvedDirect = true;
                                 }
                             }
@@ -2656,20 +2774,25 @@ namespace CogVR.Simulation
                             }
                             if (!allCompsSolved) break;
                         }
+                        if (EvaluateBoard(workingBoard, out _, out _)) break;
                     }
 
                     if (allCompsSolved && EvaluateBoard(workingBoard, out _, out _))
-                        return totalMoves;
+                    {
+                        if (snap.ScrambleMode != ScrambleKind.Moves || totalMoves.Count <= 10)
+                            return totalMoves;
+                        compFallbackSol = totalMoves;
+                    }
                 }
             }
 
-            // General single-component equivalence-class Weighted A*
+            // General single-component equivalence-class heuristic + quadratic tie-breaker
             var usedGoalSlot = new bool[m];
-            int ComputeGoalDist(sbyte[] b)
+            (int h, int sq) ComputeGoalDist2(sbyte[] b)
             {
-                if (goalClassSlots == null) return 0;
+                if (goalClassSlots == null) return (0, 0);
                 Array.Clear(usedGoalSlot, 0, m);
-                int h = 0;
+                int h = 0, sq = 0;
                 for (int c = 0; c < m; c++)
                 {
                     int tid = b[c];
@@ -2694,10 +2817,369 @@ namespace CogVR.Simulation
                         int gs = targets[ti];
                         if (!usedGoalSlot[gs] && dist[c, gs] < bestD) { bestD = dist[c, gs]; bestS = gs; }
                     }
-                    if (bestS >= 0) { usedGoalSlot[bestS] = true; h += bestD; }
+                    if (bestS >= 0) { usedGoalSlot[bestS] = true; h += bestD; sq += bestD * bestD; }
                 }
-                return h;
+                return (h, sq);
             }
+
+            // Helper: True Multi-Tile Line-Push A* (1 collinear push of any length = cost +1)
+            List<(TileInstance, SlideDirection)> RunMultiTileAStar(int weight, int maxStates, int maxDepth)
+            {
+                var st = new List<sbyte[]>();
+                var par = new List<int>();
+                var mTid = new List<int>();
+                var mDir = new List<SlideDirection>();
+                var gArr = new List<int>();
+                var bestGMap = new Dictionary<ulong, int>();
+                var hp = new List<(int prio, int idx)>();
+
+                void HpPush(int pr, int idx2)
+                {
+                    hp.Add((pr, idx2));
+                    int k = hp.Count - 1;
+                    while (k > 0)
+                    {
+                        int prt = (k - 1) >> 1;
+                        if (hp[prt].prio <= hp[k].prio) break;
+                        (hp[prt], hp[k]) = (hp[k], hp[prt]);
+                        k = prt;
+                    }
+                }
+                int HpPop()
+                {
+                    int res = hp[0].idx;
+                    int last = hp.Count - 1;
+                    hp[0] = hp[last];
+                    hp.RemoveAt(last);
+                    int k = 0;
+                    while (true)
+                    {
+                        int l = (k << 1) + 1, r = l + 1;
+                        if (l >= hp.Count) break;
+                        int best = (r < hp.Count && hp[r].prio < hp[l].prio) ? r : l;
+                        if (hp[k].prio <= hp[best].prio) break;
+                        (hp[k], hp[best]) = (hp[best], hp[k]);
+                        k = best;
+                    }
+                    return res;
+                }
+
+                bool hg = goalClassSlots != null;
+                bool huge = m >= 45 && hg;
+
+                st.Add(startBoard);
+                par.Add(-1);
+                mTid.Add(-1);
+                mDir.Add(SlideDirection.Left);
+                gArr.Add(0);
+                bestGMap[HashBoard(startBoard)] = 0;
+                var g0 = hg ? ComputeGoalDist2(startBoard) : (h: locH0, sq: 0);
+                int pr0 = huge ? (g0.h * 32 + g0.sq)
+                        : hg ? (g0.h * weight)
+                        : (g0.h * weight - score0 * 2);
+                HpPush(pr0, 0);
+
+                int fIdx = -1;
+                int bestSolG = maxDepth > 0 ? maxDepth + 1 : int.MaxValue;
+
+                while (hp.Count > 0 && st.Count < maxStates)
+                {
+                    if (ct.IsCancellationRequested) return null;
+                    int curIdx = HpPop();
+                    int curG = gArr[curIdx];
+                    if (curG >= bestSolG - 1) continue;
+                    var curB = st[curIdx];
+                    if (bestGMap.TryGetValue(HashBoard(curB), out int recG) && curG > recG) continue;
+
+                    for (int emptyC = 0; emptyC < m; emptyC++)
+                    {
+                        if (curB[emptyC] != -1) continue;
+                        foreach (var (dir, ray) in pushRays[emptyC])
+                        {
+                            for (int len = 1; len <= ray.Length; len++)
+                            {
+                                int farthest = ray[len - 1];
+                                int pushedTid = curB[farthest];
+                                if (pushedTid < 0) break;
+
+                                var nextB = (sbyte[])curB.Clone();
+                                nextB[emptyC] = curB[ray[0]];
+                                for (int k = 1; k < len; k++) nextB[ray[k - 1]] = curB[ray[k]];
+                                nextB[farthest] = -1;
+
+                                int ng = curG + 1;
+                                ulong hsh = HashBoard(nextB);
+                                if (bestGMap.TryGetValue(hsh, out int oldG) && oldG <= ng) continue;
+                                bestGMap[hsh] = ng;
+
+                                int nIdx = st.Count;
+                                st.Add(nextB);
+                                par.Add(curIdx);
+                                mTid.Add(pushedTid);
+                                mDir.Add(dir);
+                                gArr.Add(ng);
+
+                                if (EvaluateBoard(nextB, out int evSc, out int evH))
+                                {
+                                    if (ng < bestSolG) { bestSolG = ng; fIdx = nIdx; }
+                                    if (weight > 1 || maxDepth > 0) break;
+                                    continue;
+                                }
+
+                                if (ng >= bestSolG - 1) continue;
+
+                                int prio;
+                                if (huge)
+                                {
+                                    var gd = ComputeGoalDist2(nextB);
+                                    prio = ng * 16 + gd.h * 32 + gd.sq;
+                                }
+                                else if (hg)
+                                {
+                                    var gd = ComputeGoalDist2(nextB);
+                                    prio = ng * 2 + gd.h * weight;
+                                }
+                                else
+                                {
+                                    prio = ng * 2 + evH * weight - evSc * 2;
+                                }
+                                HpPush(prio, nIdx);
+                            }
+                            if (fIdx >= 0 && (weight > 1 || maxDepth > 0)) break;
+                        }
+                        if (fIdx >= 0 && (weight > 1 || maxDepth > 0)) break;
+                    }
+                    if (fIdx >= 0 && (weight > 1 || maxDepth > 0)) break;
+                }
+
+                if (fIdx < 0) return null;
+                var resSol = new List<(TileInstance, SlideDirection)>();
+                for (int t2 = fIdx; t2 > 0; t2 = par[t2])
+                    resSol.Add((movableTiles[mTid[t2]], mDir[t2]));
+                resSol.Reverse();
+                return resSol;
+            }
+
+            // Helper: Exact Multi-Tile Bidirectional BFS when all non-essential tiles in a single component are identical
+            List<(TileInstance, SlideDirection)> RunEssentialBiBFS(int maxTotalStates)
+            {
+                if (verifiedGoalBoard == null || m > 25) return null;
+                int emptyCnt = 0;
+                for (int c = 0; c < m; c++) if (startBoard[c] == -1) emptyCnt++;
+                if (emptyCnt != 1) return null;
+                for (int c = 1; c < m; c++) if (dist[0, c] >= 99) return null;
+
+                EvaluateBoard(verifiedGoalBoard, out _, out _);
+                var isEss = new bool[m];
+                byte nonEssCls = 255;
+                int essCnt = 0;
+                for (int c = 0; c < m; c++)
+                {
+                    int gTid = verifiedGoalBoard[c];
+                    if (gTid >= 0)
+                    {
+                        int allIdx = movableToAllIdx[gTid];
+                        if (tilePowered[allIdx] || Mathf.Abs(angularSpeed[allIdx]) > 0.01f ||
+                            targetedTiles.Contains(allIdx) || allTiles[allIdx].PegCount > 0 ||
+                            allTiles[allIdx].HasChime || !string.IsNullOrEmpty(allTiles[allIdx].Data?.Name))
+                        {
+                            isEss[c] = true;
+                            essCnt++;
+                        }
+                        else
+                        {
+                            byte cls = tileClass[gTid];
+                            if (nonEssCls == 255) nonEssCls = cls;
+                            else if (nonEssCls != cls) return null;
+                        }
+                    }
+                }
+                if (essCnt == 0 || essCnt >= m - 1 || nonEssCls == 255) return null;
+
+                sbyte sampleNonEssTid = -1;
+                for (int c = 0; c < m; c++)
+                    if (!isEss[c] && verifiedGoalBoard[c] >= 0) { sampleNonEssTid = verifiedGoalBoard[c]; break; }
+                if (sampleNonEssTid < 0) return null;
+
+                var fStates = new List<sbyte[]> { (sbyte[])startBoard.Clone() };
+                var fPar = new List<int> { -1 };
+                var fPushSlot = new List<int> { -1 };
+                var fDir = new List<SlideDirection> { SlideDirection.Left };
+                var fMap = new Dictionary<ulong, int>();
+                ulong hStart = HashBoard(startBoard);
+                fMap[hStart] = 0;
+
+                var bStates = new List<sbyte[]>();
+                var bPar = new List<int>();
+                var bFwdPushSlot = new List<int>();
+                var bFwdDir = new List<SlideDirection>();
+                var bMap = new Dictionary<ulong, int>();
+
+                int meetF = -1, meetB = -1;
+                for (int ec = 0; ec < m; ec++)
+                {
+                    if (isEss[ec]) continue;
+                    var gb = new sbyte[m];
+                    for (int c = 0; c < m; c++)
+                    {
+                        if (isEss[c]) gb[c] = verifiedGoalBoard[c];
+                        else if (c == ec) gb[c] = -1;
+                        else gb[c] = sampleNonEssTid;
+                    }
+                    ulong gh = HashBoard(gb);
+                    if (bMap.ContainsKey(gh)) continue;
+                    int bi = bStates.Count;
+                    bStates.Add(gb); bPar.Add(-1); bFwdPushSlot.Add(-1); bFwdDir.Add(SlideDirection.Left);
+                    bMap[gh] = bi;
+                    if (gh == hStart) { meetF = 0; meetB = bi; break; }
+                }
+
+                int fHead = 0, bHead = 0;
+                while (meetF < 0 && fHead < fStates.Count && bHead < bStates.Count && (fStates.Count + bStates.Count) < maxTotalStates)
+                {
+                    if (ct.IsCancellationRequested) return null;
+                    if (fStates.Count - fHead <= bStates.Count - bHead)
+                    {
+                        var cb = fStates[fHead];
+                        int curI = fHead++;
+                        for (int ec = 0; ec < m && meetF < 0; ec++)
+                        {
+                            if (cb[ec] != -1) continue;
+                            foreach (var (dir, ray) in pushRays[ec])
+                            {
+                                for (int len = 1; len <= ray.Length; len++)
+                                {
+                                    int far = ray[len - 1];
+                                    if (cb[far] < 0) break;
+                                    var nb = (sbyte[])cb.Clone();
+                                    nb[ec] = cb[ray[0]];
+                                    for (int k = 1; k < len; k++) nb[ray[k - 1]] = cb[ray[k]];
+                                    nb[far] = -1;
+                                    ulong nh = HashBoard(nb);
+                                    if (fMap.ContainsKey(nh)) continue;
+                                    int ni = fStates.Count;
+                                    fStates.Add(nb); fPar.Add(curI); fPushSlot.Add(far); fDir.Add(dir);
+                                    fMap[nh] = ni;
+                                    if (bMap.TryGetValue(nh, out int bi)) { meetF = ni; meetB = bi; break; }
+                                }
+                                if (meetF >= 0) break;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var cb = bStates[bHead];
+                        int curI = bHead++;
+                        for (int emptyS = 0; emptyS < m && meetF < 0; emptyS++)
+                        {
+                            if (cb[emptyS] != -1) continue;
+                            foreach (var (dir, ray) in pullRays[emptyS])
+                            {
+                                for (int len = 1; len <= ray.Length; len++)
+                                {
+                                    int far = ray[len - 1];
+                                    if (cb[far] < 0) break;
+                                    var prevB = (sbyte[])cb.Clone();
+                                    prevB[emptyS] = cb[ray[0]];
+                                    for (int k = 1; k < len; k++) prevB[ray[k - 1]] = cb[ray[k]];
+                                    prevB[far] = -1;
+                                    ulong nh = HashBoard(prevB);
+                                    if (bMap.ContainsKey(nh)) continue;
+                                    int ni = bStates.Count;
+                                    bStates.Add(prevB); bPar.Add(curI); bFwdPushSlot.Add(emptyS); bFwdDir.Add(dir);
+                                    bMap[nh] = ni;
+                                    if (fMap.TryGetValue(nh, out int fi)) { meetF = fi; meetB = ni; break; }
+                                }
+                                if (meetF >= 0) break;
+                            }
+                        }
+                    }
+                }
+
+                if (meetF < 0) return null;
+                var wb = (sbyte[])startBoard.Clone();
+                var res = new List<(TileInstance, SlideDirection)>();
+                void ApplyBiPush(int pushSlot, SlideDirection dir)
+                {
+                    sbyte pushedTid = wb[pushSlot];
+                    res.Add((movableTiles[pushedTid], dir));
+                    var chain = new List<int> { pushSlot };
+                    int cur = pushSlot;
+                    while (true)
+                    {
+                        int nxt = -1;
+                        foreach (var o in outgoingAll[cur]) if (o.dir == dir) { nxt = o.dst; break; }
+                        if (nxt < 0) break;
+                        if (wb[nxt] == -1)
+                        {
+                            for (int k = chain.Count - 1; k >= 0; k--)
+                            {
+                                int fromS = chain[k];
+                                int toS = (k == chain.Count - 1) ? nxt : chain[k + 1];
+                                wb[toS] = wb[fromS];
+                                wb[fromS] = -1;
+                            }
+                            break;
+                        }
+                        chain.Add(nxt);
+                        cur = nxt;
+                    }
+                }
+
+                var fwdChain = new List<int>();
+                for (int cur = meetF; cur > 0; cur = fPar[cur]) fwdChain.Add(cur);
+                fwdChain.Reverse();
+                foreach (int step in fwdChain) ApplyBiPush(fPushSlot[step], fDir[step]);
+                for (int cur = meetB; cur >= 0 && bPar[cur] >= 0; cur = bPar[cur]) ApplyBiPush(bFwdPushSlot[cur], bFwdDir[cur]);
+                return EvaluateBoard(wb, out _, out _) ? res : null;
+            }
+
+            // Stage 1: Moves Challenge (<= 10 multi-tile moves)
+            if (snap.ScrambleMode == ScrambleKind.Moves)
+            {
+                var biSol = RunEssentialBiBFS(80000);
+                if (biSol != null && biSol.Count <= 10) return biSol;
+                var chSol = RunMultiTileAStar(0, 140000, 10);
+                if (chSol != null) return chSol;
+                chSol = RunMultiTileAStar(1, 160000, 10);
+                if (chSol != null) return chSol;
+                chSol = RunMultiTileAStar(2, 160000, 10);
+                if (chSol != null) return chSol;
+                if (biSol != null && (compFallbackSol == null || biSol.Count < compFallbackSol.Count))
+                    compFallbackSol = biSol;
+                if (compFallbackSol != null) return compFallbackSol;
+            }
+
+            // Stage 2: Low-weight multi-tile line-push A* & exact essential BiBFS (Gold-star move counts)
+            List<(TileInstance, SlideDirection)> bestStage2 = null;
+            if (m <= 25)
+            {
+                var biSol = RunEssentialBiBFS(160000);
+                if (biSol != null) bestStage2 = biSol;
+            }
+            if (m <= 20)
+            {
+                var optSol = RunMultiTileAStar(1, 140000, 0);
+                if (optSol != null && (bestStage2 == null || optSol.Count < bestStage2.Count)) bestStage2 = optSol;
+                if (bestStage2 != null) return bestStage2;
+            }
+            if (bestStage2 != null) return bestStage2;
+            if (m < 45)
+            {
+                var fastLow = RunMultiTileAStar(2, 140000, 0);
+                if (fastLow != null) return fastLow;
+                var fastMed = RunMultiTileAStar(4, 180000, 0);
+                if (fastMed != null) return fastMed;
+            }
+            else
+            {
+                var hugeSol = RunMultiTileAStar(4, 220000, 0);
+                if (hugeSol != null) return hugeSol;
+            }
+            if (compFallbackSol != null) return compFallbackSol;
+
+            // Stage 3: Legacy single-tile weighted A* fallback
+            int ComputeGoalDist(sbyte[] b) => ComputeGoalDist2(b).h;
 
             var states = new List<sbyte[]>();
             var parentIdx = new List<int>();
