@@ -77,7 +77,7 @@ namespace CogVR.CogsData
     /// </summary>
     public static class CogsRuntimeImporter
     {
-        private const string CacheVersion = "v12";
+        private const string CacheVersion = "v13";
 
         public static string PersistentDataRoot => Path.Combine(Application.persistentDataPath, "CogsData");
         public static string CacheRoot => Path.Combine(Application.persistentDataPath, "CogsCache");
@@ -225,6 +225,8 @@ namespace CogVR.CogsData
             string texOut = Path.Combine(cacheRoot, "Textures");
             string meshOut = Path.Combine(cacheRoot, "Meshes");
             string audioOut = Path.Combine(cacheRoot, "Audio");
+            string fontOut = Path.Combine(persistentRoot, "fonts");
+            Directory.CreateDirectory(fontOut);
             Directory.CreateDirectory(puzzlesOut);
             Directory.CreateDirectory(locOut);
             Directory.CreateDirectory(texOut);
@@ -300,6 +302,10 @@ namespace CogVR.CogsData
                             foreach (var kv in sharedMeshNameMap)
                                 meshNameMap[kv.Key] = kv.Value;
                         }
+
+                        // 3b. Fonts (the original's TrueType files, for the menu labels)
+                        foreach (var fontInfo in afileInst.file.GetAssetsOfType(AssetClassID.Font))
+                            ExtractFont(am, afileInst, fontInfo, fontOut);
 
                         // 4. Audio
                         var audioInfos = afileInst.file.GetAssetsOfType(AssetClassID.AudioClip);
@@ -1228,6 +1234,33 @@ namespace CogVR.CogsData
             {
                 Debug.LogWarning($"[CogVR] Failed reading cached mesh {name}: {ex.Message}");
                 return null;
+            }
+        }
+
+        /// <summary>Writes a Font asset's embedded TrueType data to fonts/&lt;name&gt;.ttf.</summary>
+        private static void ExtractFont(AssetsManager am, AssetsFileInstance afileInst, AssetFileInfo info, string outDir)
+        {
+            try
+            {
+                var bf = am.GetBaseField(afileInst, info);
+                string name = bf["m_Name"].AsString;
+                if (string.IsNullOrEmpty(name)) return;
+                var arr = bf["m_FontData"]["Array"];
+                byte[] data = null;
+                try { data = arr.AsByteArray; } catch { }
+                if (data == null || data.Length == 0)
+                {
+                    var kids = arr.Children;
+                    data = new byte[kids.Count];
+                    for (int i = 0; i < kids.Count; i++) data[i] = unchecked((byte)kids[i].AsInt);
+                }
+                if (data.Length < 12) return;   // no embedded font data
+                foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+                File.WriteAllBytes(Path.Combine(outDir, name + ".ttf"), data);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[CogVR] Runtime skipped Font {info.PathId}: {ex.Message}");
             }
         }
 

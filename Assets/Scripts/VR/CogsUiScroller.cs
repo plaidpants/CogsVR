@@ -20,6 +20,7 @@ namespace CogVR.VR
             foreach (var m in new[] { _quadMat, _highlightMat, _symbolMat }) if (m != null) UnityEngine.Object.Destroy(m);
             if (_highlightMesh != null) UnityEngine.Object.Destroy(_highlightMesh);
             if (_symbolMesh != null) UnityEngine.Object.Destroy(_symbolMesh);
+            if (_curvedMesh != null) UnityEngine.Object.Destroy(_curvedMesh);
             if (_studio != null) UnityEngine.Object.Destroy(_studio.gameObject);
         }
 
@@ -48,6 +49,12 @@ namespace CogVR.VR
         private readonly List<TextMeshPro> _rows = new List<TextMeshPro>();
         private readonly Mesh _highlightMesh = new Mesh();
         private readonly Mesh _symbolMesh = new Mesh();
+
+        // The list drawn on the original's curved text sheet (it rolls round the scroll's ends),
+        // rather than on the flat stand-in quad. Clicks map through the sheet's profile.
+        private readonly Mesh _curvedMesh;
+        private readonly Transform _sheetTf;
+        private readonly float[] _profileY, _profileV;   // sheet-local y -> texture v (0 top .. 1 bottom)
 
         // An off-stage "studio" far below the scene: the list is laid out there in texel units
         // and photographed into the render texture by its own camera, so the text renders
@@ -92,7 +99,45 @@ namespace CogVR.VR
             for (int i = 1; i < renderers.Length; i++) wb.Encapsulate(renderers[i].bounds);
             foreach (var r in renderers) if (r != background) r.enabled = false;   // its texture was a runtime render target
 
-            _texHeight = Mathf.Clamp(Mathf.RoundToInt(TexWidth * wb.size.y / Mathf.Max(1e-5f, wb.size.x)), 128, 1024);
+            // The original text sheet: a strip that runs flat down the scroll and curls back over
+            // both rollers, its V running evenly along it from top (0) to bottom (1).
+            MeshRenderer sheetR = null;
+            foreach (var r in renderers)
+                if (r != background && r is MeshRenderer mr && r.GetComponent<MeshFilter>()?.sharedMesh != null) { sheetR = mr; break; }
+            Mesh sheetMesh = sheetR != null ? sheetR.GetComponent<MeshFilter>().sharedMesh : null;
+            float arc = 0f, width = 0f;
+            if (sheetMesh != null && sheetMesh.isReadable && sheetMesh.vertexCount >= 4 && sheetMesh.uv != null && sheetMesh.uv.Length == sheetMesh.vertexCount)
+            {
+                var verts = sheetMesh.vertices;
+                var uvs = sheetMesh.uv;
+                Vector3 sc = sheetR.transform.lossyScale;
+                Vector3 Scaled(Vector3 v) => new Vector3(v.x * sc.x, v.y * sc.y, v.z * sc.z);
+                var left = new List<int>();
+                for (int i = 0; i < verts.Length; i++) if (uvs[i].x < 0.5f) left.Add(i);
+                left.Sort((a, b) => uvs[a].y.CompareTo(uvs[b].y));
+                for (int i = 1; i < left.Count; i++) arc += (Scaled(verts[left[i]]) - Scaled(verts[left[i - 1]])).magnitude;
+                float vSpan = left.Count > 1 ? uvs[left[left.Count - 1]].y - uvs[left[0]].y : 0f;
+                width = Mathf.Abs(sheetMesh.bounds.size.x * sc.x);
+                if (left.Count >= 2 && vSpan > 0.5f && arc > 1e-5f && width > 1e-5f)
+                {
+                    arc /= vSpan;   // per whole texture
+                    _profileY = new float[left.Count];
+                    _profileV = new float[left.Count];
+                    for (int i = 0; i < left.Count; i++) { _profileY[i] = verts[left[i]].y; _profileV[i] = uvs[left[i]].y; }
+
+                    // Our render target has its top row at v = 1; the sheet's top is v = 0.
+                    _curvedMesh = UnityEngine.Object.Instantiate(sheetMesh);
+                    _curvedMesh.name = "CogVR_PuzzleScrollSheet";
+                    var flipped = new Vector2[uvs.Length];
+                    for (int i = 0; i < uvs.Length; i++) flipped[i] = new Vector2(uvs[i].x, 1f - uvs[i].y);
+                    _curvedMesh.uv = flipped;
+                    _sheetTf = sheetR.transform;
+                }
+            }
+
+            _texHeight = _curvedMesh != null
+                ? Mathf.Clamp(Mathf.RoundToInt(TexWidth * arc / width), 128, 1024)
+                : Mathf.Clamp(Mathf.RoundToInt(TexWidth * wb.size.y / Mathf.Max(1e-5f, wb.size.x)), 128, 1024);
             _rt = new RenderTexture(TexWidth, _texHeight, 0, RenderTextureFormat.ARGB32) { name = "CogVR_PuzzleScroll", useMipMap = false };
             _rt.Create();
 
@@ -112,9 +157,20 @@ namespace CogVR.VR
             Vector3 ps = frame.lossyScale;
             _quad.localScale = new Vector3(wb.size.x / Mathf.Max(1e-5f, Mathf.Abs(ps.x)), wb.size.y / Mathf.Max(1e-5f, Mathf.Abs(ps.y)), 1f / Mathf.Max(1e-5f, Mathf.Abs(ps.z)));
             go.AddComponent<MeshFilter>().sharedMesh = BuildQuad();
-            go.AddComponent<MeshRenderer>().sharedMaterial = _quadMat;
+            var quadR = go.AddComponent<MeshRenderer>();
+            quadR.sharedMaterial = _quadMat;
             var col = go.AddComponent<BoxCollider>();
             col.size = new Vector3(1f, 1f, 0.01f);
+
+            if (_curvedMesh != null)
+            {
+                // Draw on the curved sheet; the quad stays only as the click target.
+                sheetR.GetComponent<MeshFilter>().sharedMesh = _curvedMesh;
+                sheetR.sharedMaterial = _quadMat;
+                sheetR.enabled = true;
+                quadR.enabled = false;
+                Debug.Log($"[CogVR] Puzzle list drawn on the curved scroll sheet ({TexWidth}x{_texHeight}).");
+            }
 
             if (background != null)
             {
@@ -161,12 +217,15 @@ namespace CogVR.VR
             symGo.AddComponent<MeshFilter>().sharedMesh = _symbolMesh;
             symGo.AddComponent<MeshRenderer>().sharedMaterial = _symbolMat;
 
+            // The original's lettering for the titles (null keeps the default font).
+            var titleFont = CogVRFonts.Get("MARYJ_");
             int rows = _texHeight / LineHeight + 2;
             for (int i = 0; i < rows; i++)
             {
                 var rowGo = new GameObject($"CogVR_ScrollRow{i}");
                 rowGo.transform.SetParent(_studio, false);
                 var tmp = rowGo.AddComponent<TextMeshPro>();
+                if (titleFont != null) tmp.font = titleFont;
                 tmp.enableWordWrapping = false;
                 tmp.overflowMode = TextOverflowModes.Ellipsis;
                 tmp.alignment = TextAlignmentOptions.MidlineLeft;
@@ -242,10 +301,32 @@ namespace CogVR.VR
         public void ClickAt(Vector3 worldPoint)
         {
             if (_quad == null || _titles.Length == 0) return;
-            Vector3 local = _quad.InverseTransformPoint(worldPoint);      // quad spans -0.5..0.5
-            float yPx = (0.5f - local.y) * _texHeight + _scroll * _texHeight;
+            float v;
+            if (_sheetTf != null && _profileY != null)
+                v = SheetV(_sheetTf.InverseTransformPoint(worldPoint).y);
+            else
+                v = 0.5f - _quad.InverseTransformPoint(worldPoint).y;   // quad spans -0.5..0.5
+            float yPx = v * _texHeight + _scroll * _texHeight;
             int line = Mathf.FloorToInt((yPx - FirstLine) / LineHeight);
             if (line >= 0 && line < _titles.Length) LineClicked?.Invoke(line);
+        }
+
+        /// <summary>Texture V (0 top .. 1 bottom) at a sheet-local height, along its profile.</summary>
+        private float SheetV(float y)
+        {
+            int n = _profileY.Length;
+            // The profile runs top (v 0, high y) to bottom (v 1, low y).
+            if (y >= _profileY[0]) return _profileV[0];
+            for (int i = 1; i < n; i++)
+            {
+                if (y >= _profileY[i])
+                {
+                    float span = _profileY[i - 1] - _profileY[i];
+                    float t = span > 1e-6f ? (_profileY[i - 1] - y) / span : 0f;
+                    return Mathf.Lerp(_profileV[i - 1], _profileV[i], t);
+                }
+            }
+            return _profileV[n - 1];
         }
 
         public void Tick(float dtMs)

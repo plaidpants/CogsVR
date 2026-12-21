@@ -237,9 +237,18 @@ namespace CogVR.VR
             { "TextDetails", -10f }, { "TextDescriptionTime", -10f }, { "TextDescriptionMoves", -10f },
             { "TextHowto1", -10f }, { "TextHowto2", -10f }, { "TextHowto3", -10f }, { "TextHowto4", -10f },
             { "TextHowto5", -10f }, { "TextHowto6", -10f }, { "TextHowto7", -10f },
-            // The original's 33 assumed its own font; the default font's lines are shorter, so the
-            // award targets need more spacing to land on their three plaques.
+            // The original's 33 assumes its own font (see OriginalFontLineSpacing); the default
+            // font's lines are shorter, so the award targets need more to land on their plaques.
             { "TextPregameTime", 60f }, { "TextPregameMoves", 60f },
+        };
+
+        // How far to raise the award-target columns, as a share of a line (old-style figures).
+        private const float PregameFigureRaise = 0.19f;
+
+        // The original's spacing, for when its own font (Mary Jane) is in use.
+        private static readonly Dictionary<string, float> OriginalFontLineSpacing = new Dictionary<string, float>
+        {
+            { "TextPregameTime", 33f }, { "TextPregameMoves", 33f },
         };
 
         // Fallback words if a key is missing from the player's stringLibrary.
@@ -854,6 +863,9 @@ namespace CogVR.VR
                 _noteSprite = null;
                 Debug.LogWarning("[CogVR] Note glyph not available: " + ex.Message);
             }
+            // The original's own lettering, from the player's Cogs data (null keeps the default font).
+            var plateFont = CogVRFonts.Get(PlateFontName);
+            var bodyFont = CogVRFonts.Get(BodyFontName);
             foreach (var tf in _rig.UiRoot.GetComponentsInChildren<Transform>(true))
             {
                 string n = tf.name;
@@ -862,15 +874,29 @@ namespace CogVR.VR
                 if (!known && !dynamic) continue;
 
                 var tmp = MakeText(tf, known ? Str(key) : string.Empty, LabelSize(n), LabelColor(n),
-                    n.StartsWith("TextPregame", StringComparison.Ordinal) ? VerticalAlignmentOptions.Top : VerticalAlignmentOptions.Middle);
+                    n.StartsWith("TextPregame", StringComparison.Ordinal) ? VerticalAlignmentOptions.Top : VerticalAlignmentOptions.Middle,
+                    font: IsBodyText(n) ? bodyFont : plateFont);
                 if (LabelMargins.TryGetValue(n, out Vector4 margin))
                 {
+                    // The original font's old-style figures sit at lowercase height, so a column of
+                    // times or moves reads low on its plaques: raise it a little (a share of a line).
+                    var used = IsBodyText(n) ? bodyFont : plateFont;
+                    if (used != null && n.StartsWith("TextPregame", StringComparison.Ordinal))
+                    {
+                        var face = used.faceInfo;
+                        float size = LabelSize(n);
+                        float pitch = size * 0.1f * face.lineHeight / Mathf.Max(1f, face.pointSize) * face.scale
+                                      + size * 0.001f * OriginalFontLineSpacing[n];
+                        margin.y -= PregameFigureRaise * pitch;
+                    }
                     // Plate labels (one line, ~2.2 top/bottom margins) get a little extra room at
                     // the sides so shrunken text clears the rivets.
                     if (margin.y > 2f && margin.w > 2f) { margin.x += PlateRivetClearance; margin.z += PlateRivetClearance; }
                     tmp.margin = margin;
                 }
-                if (LabelLineSpacing.TryGetValue(n, out float spacing)) tmp.lineSpacing = spacing;
+                bool originalFont = (IsBodyText(n) ? bodyFont : plateFont) != null;
+                if (originalFont && OriginalFontLineSpacing.TryGetValue(n, out float orig)) tmp.lineSpacing = orig;
+                else if (LabelLineSpacing.TryGetValue(n, out float spacing)) tmp.lineSpacing = spacing;
                 if (!_texts.TryGetValue(n, out var list)) _texts[n] = list = new List<TextMeshPro>();
                 list.Add(tmp);
             }
@@ -945,6 +971,15 @@ namespace CogVR.VR
         /// </summary>
         private static Color Ink(Color c) => QualitySettings.activeColorSpace == ColorSpace.Linear ? c.linear : c;
 
+        private const string PlateFontName = "MARYJSC";   // Mary Jane Small Caps: plates and buttons
+        private const string BodyFontName = "MARYJ_";     // Mary Jane Antique: the longer texts
+
+        /// <summary>Running text (How to Play pages, puzzle descriptions, pre-game lines) rather than a plate label.</summary>
+        private static bool IsBodyText(string n) =>
+            (n.StartsWith("TextHowto", StringComparison.Ordinal) && n.Length == 10 && char.IsDigit(n[9])) ||
+            n.StartsWith("TextDescription", StringComparison.Ordinal) || n == "TextDetails" ||
+            n.StartsWith("TextPregame", StringComparison.Ordinal);
+
         private static float LabelSize(string n)
         {
             if (n.StartsWith("TextHowto", StringComparison.Ordinal) && n.Length == 10 && char.IsDigit(n[9])) return 2f;
@@ -964,7 +999,7 @@ namespace CogVR.VR
 
         /// <summary>Adds a TextMeshPro to a text node (or a child if the node has a mesh), keeping its pose.</summary>
         private static TextMeshPro MakeText(Transform node, string text, float size, Color color,
-            VerticalAlignmentOptions vAlign = VerticalAlignmentOptions.Middle, Vector2? rectSize = null)
+            VerticalAlignmentOptions vAlign = VerticalAlignmentOptions.Middle, Vector2? rectSize = null, TMP_FontAsset font = null)
         {
             GameObject host = node.gameObject;
             if (host.GetComponent<MeshFilter>() != null || host.GetComponent<MeshRenderer>() != null)
@@ -981,6 +1016,7 @@ namespace CogVR.VR
             host.transform.localRotation = lr;
             host.transform.localScale = ls;
 
+            if (font != null) tmp.font = font;
             tmp.rectTransform.pivot = new Vector2(0.5f, 0.5f);
             tmp.rectTransform.sizeDelta = rectSize ?? new Vector2(20f, 5f);
             tmp.enableWordWrapping = false;
