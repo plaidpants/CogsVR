@@ -77,7 +77,7 @@ namespace CogVR.CogsData
     /// </summary>
     public static class CogsRuntimeImporter
     {
-        private const string CacheVersion = "v13";
+        private const string CacheVersion = "v14";
 
         public static string PersistentDataRoot => Path.Combine(Application.persistentDataPath, "CogsData");
         public static string CacheRoot => Path.Combine(Application.persistentDataPath, "CogsCache");
@@ -233,6 +233,17 @@ namespace CogVR.CogsData
             Directory.CreateDirectory(meshOut);
             Directory.CreateDirectory(audioOut);
 
+            // Capture ASTC hardware support on the main thread before starting the background import.
+            bool useAstc = CogsAstcEncoder.IsSupportedOnCurrentDevice();
+
+            // Clear old cached textures so stale .png files from earlier cache versions don't coexist with .cgastc.
+            try
+            {
+                foreach (string oldFile in Directory.GetFiles(texOut))
+                    File.Delete(oldFile);
+            }
+            catch { }
+
             // Run the entire CPU/IO extraction on a background thread so Quest VR head tracking never locks up
             string bgStatus = "Importing Cogs puzzles & text...";
             RuntimePrefabCatalog catalog = null;
@@ -241,6 +252,7 @@ namespace CogVR.CogsData
 
             var extractTask = Task.Run(() =>
             {
+                using (var astcSession = useAstc ? new CogsAstcEncoder.EncoderSession() : null)
                 try
                 {
                     string resourcesAssets = Path.Combine(cogsDataDir, "resources.assets");
@@ -266,6 +278,9 @@ namespace CogVR.CogsData
 
                     string[] assetFiles = { "sharedassets0.assets", "resources.assets" };
                     int texCount = 0;
+                    int astcTexCount = 0;
+                    long totalRawTexBytes = 0;
+                    long totalAstcTexBytes = 0;
                     int meshCount = 0;
                     int audioCount = 0;
 
@@ -282,9 +297,19 @@ namespace CogVR.CogsData
                         var texInfos = afileInst.file.GetAssetsOfType(AssetClassID.Texture2D);
                         for (int i = 0; i < texInfos.Count; i++)
                         {
-                            bgStatus = $"Importing textures ({texCount})...";
-                            if (ExtractSingleTexture(am, afileInst, texInfos[i], texOut, seenTex, texNameMap, pngWriter))
+                            bgStatus = useAstc
+                                ? $"Compressing textures ({i + 1}/{texInfos.Count})..."
+                                : $"Importing textures ({texCount})...";
+                            if (ExtractSingleTexture(am, afileInst, texInfos[i], texOut, seenTex, texNameMap, pngWriter, astcSession, out bool encodedAstc, out long rawBytes, out long astcBytes))
+                            {
                                 texCount++;
+                                totalRawTexBytes += rawBytes;
+                                if (encodedAstc)
+                                {
+                                    astcTexCount++;
+                                    totalAstcTexBytes += astcBytes;
+                                }
+                            }
                         }
 
                         // 3. Meshes
@@ -349,7 +374,10 @@ namespace CogVR.CogsData
                     am.UnloadAll();
                     catalog = builtCatalog;
                     uiSceneCatalog = builtUiScene;
-                    Debug.Log($"[CogVR] On-device import complete: {puzzleCount} puzzles, {texCount} textures, {meshCount} meshes, {audioCount} audio, {builtCatalog.Prefabs.Count} prefabs, {builtUiScene.Nodes.Count} UI scene nodes.");
+                    string astcNote = astcTexCount > 0
+                        ? $" ({astcTexCount} ASTC: {totalAstcTexBytes / 1048576f:F1} MB vs {totalRawTexBytes / 1048576f:F1} MB RGBA32)"
+                        : "";
+                    Debug.Log($"[CogVR] On-device import complete: {puzzleCount} puzzles, {texCount} textures{astcNote}, {meshCount} meshes, {audioCount} audio, {builtCatalog.Prefabs.Count} prefabs, {builtUiScene.Nodes.Count} UI scene nodes.");
                 }
                 catch (System.Threading.ThreadAbortException)
                 {
@@ -405,27 +433,64 @@ namespace CogVR.CogsData
             // 1. Load Textures (time-sliced to <= 6 ms/frame to keep VR head tracking smooth)
             if (Directory.Exists(texDir))
             {
+                string[] astcFiles = Directory.GetFiles(texDir, "*.cgastc");
                 string[] pngs = Directory.GetFiles(texDir, "*.png");
-                for (int i = 0; i < pngs.Length; i++)
+                var loadedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int totalTexFiles = astcFiles.Length + pngs.Length;
+                int loadedIdx = 0;
+                int astcLoaded = 0, pngLoaded = 0;
+                long astcGpuBytes = 0, pngGpuBytes = 0, equivRgbaBytes = 0;
+
+                // 1a. Fast path: pre-compressed ASTC textures (.cgastc) loaded directly with LoadRawTextureData
+                for (int i = 0; i < astcFiles.Length; i++, loadedIdx++)
                 {
                     if (frameSw.ElapsedMilliseconds >= FrameBudgetMs)
                     {
-                        onStatus?.Invoke($"Loading textures ({i}/{pngs.Length})...");
+                        onStatus?.Invoke($"Loading textures ({loadedIdx}/{totalTexFiles})...");
+                        yield return null;
+                        frameSw.Restart();
+                    }
+                    string name = Path.GetFileNameWithoutExtension(astcFiles[i]);
+                    Texture2D tex = CogsAstcEncoder.LoadCachedAstcTexture(astcFiles[i], name, out long gpuBytes);
+                    if (tex != null)
+                    {
+                        loadedNames.Add(name);
+                        library.RegisterRuntimeTexture(name, tex);
+                        astcLoaded++;
+                        astcGpuBytes += gpuBytes;
+                        equivRgbaBytes += CogsAstcEncoder.EstimateUncompressedMipBytes(tex.width, tex.height);
+                    }
+                }
+
+                // 1b. Uncompressed PNG textures (Desktop Editor, or CPU-readback font/parchment textures on Quest)
+                for (int i = 0; i < pngs.Length; i++, loadedIdx++)
+                {
+                    if (frameSw.ElapsedMilliseconds >= FrameBudgetMs)
+                    {
+                        onStatus?.Invoke($"Loading textures ({loadedIdx}/{totalTexFiles})...");
                         yield return null;
                         frameSw.Restart();
                     }
                     string name = Path.GetFileNameWithoutExtension(pngs[i]);
-                    bool isNormal = name.IndexOf("-normal", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    name.IndexOf("bump", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (loadedNames.Contains(name)) continue;
+
+                    bool isNormal = CogsAstcEncoder.IsNormalMapName(name);
                     byte[] bytes = File.ReadAllBytes(pngs[i]);
                     var tex = new Texture2D(2, 2, UnityEngine.TextureFormat.RGBA32, mipChain: true, linear: isNormal);
                     tex.name = name;
                     // Normal maps need their pixels once: the game's are stored packed (X in alpha, Y in
                     // green, red all white), which neither the desktop nor the Quest decoder reads as-is.
                     bool rewrite = isNormal;
-                    // Nothing reads these pixels on the CPU later (the credits read the font through the GPU),
-                    // so drop the CPU copy once uploaded: about half the texture memory on the Quest.
-                    if (tex.LoadImage(bytes, markNonReadable: !rewrite))
+#if !UNITY_ANDROID && !UNITY_IOS
+                    // On Desktop/PC, compress eligible textures to DXT1/DXT5 via Texture2D.Compress(true).
+                    CogsAstcEncoder.ChooseEncoding(name, 256, 256, out _, out bool keepUncompressedDesktop, out _, out _);
+                    bool tryDesktopCompress = !keepUncompressedDesktop;
+#else
+                    bool tryDesktopCompress = false;
+#endif
+                    // Keep readable only if we need to rewrite normal pixels or run Desktop DXT compression.
+                    bool needReadable = rewrite || tryDesktopCompress;
+                    if (tex.LoadImage(bytes, markNonReadable: !needReadable))
                     {
                         if (rewrite)
                         {
@@ -449,8 +514,28 @@ namespace CogVR.CogsData
 #endif
                             }
                             tex.SetPixels32(px);
-                            tex.Apply(true, true);
+                            tex.Apply(true, !tryDesktopCompress);
                         }
+
+                        bool desktopCompressed = false;
+                        if (tryDesktopCompress && (tex.width % 4) == 0 && (tex.height % 4) == 0)
+                        {
+                            tex.Compress(true);
+                            tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                            desktopCompressed = tex.format == UnityEngine.TextureFormat.DXT1 || tex.format == UnityEngine.TextureFormat.DXT5;
+                        }
+                        else if (tryDesktopCompress && !rewrite)
+                        {
+                            tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                        }
+
+                        long rawBytes = CogsAstcEncoder.EstimateUncompressedMipBytes(tex.width, tex.height);
+                        long actualGpuBytes = desktopCompressed
+                            ? (tex.format == UnityEngine.TextureFormat.DXT1 ? rawBytes / 8 : rawBytes / 4)
+                            : rawBytes;
+                        pngLoaded++;
+                        pngGpuBytes += actualGpuBytes;
+                        equivRgbaBytes += rawBytes;
                         library.RegisterRuntimeTexture(name, tex);
                     }
                     else
@@ -458,6 +543,8 @@ namespace CogVR.CogsData
                         UnityEngine.Object.Destroy(tex);
                     }
                 }
+
+                Debug.Log($"[CogVR] Textures loaded: {astcLoaded} ASTC ({astcGpuBytes / 1048576f:F1} MB) + {pngLoaded} RGBA32 ({pngGpuBytes / 1048576f:F1} MB) = {(astcGpuBytes + pngGpuBytes) / 1048576f:F1} MB GPU vs {equivRgbaBytes / 1048576f:F1} MB uncompressed | Unity TexMem={Texture.currentTextureMemory / 1048576f:F1} MB, Alloc={UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / 1048576f:F1} MB");
             }
 
             // 2. Load Binary Meshes (time-sliced)
@@ -565,8 +652,15 @@ namespace CogVR.CogsData
             string outDir,
             HashSet<string> seen,
             Dictionary<long, string> texNameMap,
-            ImageWriter pngWriter)
+            ImageWriter pngWriter,
+            CogsAstcEncoder.EncoderSession astcSession,
+            out bool encodedAstc,
+            out long rawMipBytes,
+            out long astcBytes)
         {
+            encodedAstc = false;
+            rawMipBytes = 0;
+            astcBytes = 0;
             try
             {
                 var baseField = am.GetBaseField(afileInst, info);
@@ -587,27 +681,51 @@ namespace CogVR.CogsData
                 if (rgba == null || rgba.Length == 0)
                     return false;
 
-                // Un-swizzle DXT5nm normal maps to standard tangent-space RGB (R=X, G=Y, B=Z, A=255)
-                if (name.IndexOf("-normal", StringComparison.OrdinalIgnoreCase) >= 0 && rgba.Length >= 4 && rgba[0] == 255)
+                CogsAstcEncoder.ChooseEncoding(name, texFile.m_Width, texFile.m_Height,
+                    out bool isNormal, out bool keepUncompressed, out int blockX, out int blockY);
+
+                // Un-swizzle packed DXT5nm normal maps (red ~255, X in alpha, Y in green) to tangent-space RGB
+                if (isNormal && rgba.Length >= 4)
                 {
-                    for (int i = 0; i + 3 < rgba.Length; i += 4)
+                    int samples = 0, whiteRed = 0;
+                    for (int p = 0; p + 3 < rgba.Length; p += 97 * 4)
                     {
-                        byte nx = rgba[i + 3];
-                        byte ny = rgba[i + 1];
-                        float fx = (nx / 255f) * 2f - 1f;
-                        float fy = (ny / 255f) * 2f - 1f;
-                        float fz = (float)Math.Sqrt(Math.Max(0f, Math.Min(1f, 1f - fx * fx - fy * fy)));
-                        rgba[i] = nx;
-                        rgba[i + 1] = ny;
-                        rgba[i + 2] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round((fz * 0.5f + 0.5f) * 255f)));
-                        rgba[i + 3] = 255;
+                        samples++;
+                        if (rgba[p] >= 250) whiteRed++;
+                    }
+                    bool packed = samples > 0 && whiteRed >= samples * 0.98f;
+                    if (packed)
+                    {
+                        for (int i = 0; i + 3 < rgba.Length; i += 4)
+                        {
+                            byte nx = rgba[i + 3];
+                            byte ny = rgba[i + 1];
+                            float fx = nx / 127.5f - 1f;
+                            float fy = ny / 127.5f - 1f;
+                            float fz = (float)Math.Sqrt(Math.Max(0f, Math.Min(1f, 1f - fx * fx - fy * fy)));
+                            rgba[i] = nx;
+                            rgba[i + 1] = ny;
+                            rgba[i + 2] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round((fz * 0.5f + 0.5f) * 255f)));
+                            rgba[i + 3] = 255;
+                        }
                     }
                 }
 
-                // Rows are written as decoded (Unity's bottom-to-top order), so each texture loads
-                // upside down compared with the original. That stands in for the original materials'
-                // y = -1 tiling, which the puzzle meshes rely on; code that maps texels by hand
-                // (the menu rig, counters, scroll glyphs) converts with this in mind.
+                rawMipBytes = CogsAstcEncoder.EstimateUncompressedMipBytes(texFile.m_Width, texFile.m_Height);
+
+                // On Quest (Android ARM64), compress directly to ASTC (.cgastc) with full mipmaps.
+                // Rows stay in decoded bottom-to-top order (standing in for original materials' y = -1 tiling).
+                if (astcSession != null && !keepUncompressed)
+                {
+                    string astcPath = Path.Combine(outDir, $"{name}.cgastc");
+                    if (astcSession.EncodeAndWriteFile(rgba, texFile.m_Width, texFile.m_Height, blockX, blockY, isNormal, astcPath, out astcBytes))
+                    {
+                        encodedAstc = true;
+                        return true;
+                    }
+                }
+
+                // Fallback / Desktop / CPU-readback textures: write PNG
                 using (var fs = File.Open(Path.Combine(outDir, $"{name}.png"), FileMode.Create, FileAccess.Write))
                 {
                     pngWriter.WritePng(rgba, texFile.m_Width, texFile.m_Height, ColorComponents.RedGreenBlueAlpha, fs);

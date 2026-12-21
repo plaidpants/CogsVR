@@ -56,6 +56,7 @@ namespace CogVR.Simulation
         /// <summary>Which starting layout the next board uses: the normal one or a challenge's.</summary>
         public enum ScrambleKind { Normal, Time, Moves }
         public static ScrambleKind ScrambleChoice = ScrambleKind.Normal;
+        public const int MovesChallengeLimit = 10;
 
         /// <summary>While true (e.g. the headset's system menu is open) the puzzle clock doesn't run.</summary>
         public static bool ClockPaused;
@@ -2779,7 +2780,7 @@ namespace CogVR.Simulation
 
                     if (allCompsSolved && EvaluateBoard(workingBoard, out _, out _))
                     {
-                        if (snap.ScrambleMode != ScrambleKind.Moves || totalMoves.Count <= 10)
+                        if (snap.ScrambleMode != ScrambleKind.Moves || totalMoves.Count <= MovesChallengeLimit)
                             return totalMoves;
                         compFallbackSol = totalMoves;
                     }
@@ -3134,16 +3135,16 @@ namespace CogVR.Simulation
                 return EvaluateBoard(wb, out _, out _) ? res : null;
             }
 
-            // Stage 1: Moves Challenge (<= 10 multi-tile moves)
+            // Stage 1: Moves Challenge (<= MovesChallengeLimit multi-tile moves)
             if (snap.ScrambleMode == ScrambleKind.Moves)
             {
                 var biSol = RunEssentialBiBFS(80000);
-                if (biSol != null && biSol.Count <= 10) return biSol;
-                var chSol = RunMultiTileAStar(0, 140000, 10);
+                if (biSol != null && biSol.Count <= MovesChallengeLimit) return biSol;
+                var chSol = RunMultiTileAStar(0, 140000, MovesChallengeLimit);
                 if (chSol != null) return chSol;
-                chSol = RunMultiTileAStar(1, 160000, 10);
+                chSol = RunMultiTileAStar(1, 160000, MovesChallengeLimit);
                 if (chSol != null) return chSol;
-                chSol = RunMultiTileAStar(2, 160000, 10);
+                chSol = RunMultiTileAStar(2, 160000, MovesChallengeLimit);
                 if (chSol != null) return chSol;
                 if (biSol != null && (compFallbackSol == null || biSol.Count < compFallbackSol.Count))
                     compFallbackSol = biSol;

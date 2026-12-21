@@ -270,7 +270,7 @@ namespace CogVR.VR
         private static readonly Color InkBlack = Color.black;
 
         private const int TimeChallengeLimitSec = 30;
-        private const int MovesChallengeLimit = 10;
+        private const int MovesChallengeLimit = PuzzleBoard.MovesChallengeLimit;
         // How long a board on its last move gets to show it is solved before "out of moves".
         private const float OutOfMovesSettleMs = 2500f;
         private const float OutOfMovesSettleTuneMs = 8000f;   // a tune has to be heard through
