@@ -438,8 +438,8 @@ namespace CogVR.CogsData
                 var loadedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 int totalTexFiles = astcFiles.Length + pngs.Length;
                 int loadedIdx = 0;
-                int astcLoaded = 0, pngLoaded = 0;
-                long astcGpuBytes = 0, pngGpuBytes = 0, equivRgbaBytes = 0;
+                int astcLoaded = 0, dxtLoaded = 0, rgbaLoaded = 0;
+                long astcGpuBytes = 0, dxtGpuBytes = 0, rgbaGpuBytes = 0, equivRgbaBytes = 0;
 
                 // 1a. Fast path: pre-compressed ASTC textures (.cgastc) loaded directly with LoadRawTextureData
                 for (int i = 0; i < astcFiles.Length; i++, loadedIdx++)
@@ -482,7 +482,8 @@ namespace CogVR.CogsData
                     // green, red all white), which neither the desktop nor the Quest decoder reads as-is.
                     bool rewrite = isNormal;
 #if !UNITY_ANDROID && !UNITY_IOS
-                    // On Desktop/PC, compress eligible textures to DXT1/DXT5 via Texture2D.Compress(true).
+                    // On Desktop/PC, compress eligible textures to DXT1/DXT5 via fast Texture2D.Compress(false)
+                    // to avoid main-thread frame stutters in the Editor or over Link.
                     CogsAstcEncoder.ChooseEncoding(name, 256, 256, out _, out bool keepUncompressedDesktop, out _, out _);
                     bool tryDesktopCompress = !keepUncompressedDesktop;
 #else
@@ -520,21 +521,26 @@ namespace CogVR.CogsData
                         bool desktopCompressed = false;
                         if (tryDesktopCompress && (tex.width % 4) == 0 && (tex.height % 4) == 0)
                         {
-                            tex.Compress(true);
+                            tex.Compress(false);
                             tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
                             desktopCompressed = tex.format == UnityEngine.TextureFormat.DXT1 || tex.format == UnityEngine.TextureFormat.DXT5;
                         }
-                        else if (tryDesktopCompress && !rewrite)
+                        else if (tryDesktopCompress)
                         {
                             tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
                         }
 
                         long rawBytes = CogsAstcEncoder.EstimateUncompressedMipBytes(tex.width, tex.height);
-                        long actualGpuBytes = desktopCompressed
-                            ? (tex.format == UnityEngine.TextureFormat.DXT1 ? rawBytes / 8 : rawBytes / 4)
-                            : rawBytes;
-                        pngLoaded++;
-                        pngGpuBytes += actualGpuBytes;
+                        if (desktopCompressed)
+                        {
+                            dxtLoaded++;
+                            dxtGpuBytes += tex.format == UnityEngine.TextureFormat.DXT1 ? rawBytes / 8 : rawBytes / 4;
+                        }
+                        else
+                        {
+                            rgbaLoaded++;
+                            rgbaGpuBytes += rawBytes;
+                        }
                         equivRgbaBytes += rawBytes;
                         library.RegisterRuntimeTexture(name, tex);
                     }
@@ -544,7 +550,8 @@ namespace CogVR.CogsData
                     }
                 }
 
-                Debug.Log($"[CogVR] Textures loaded: {astcLoaded} ASTC ({astcGpuBytes / 1048576f:F1} MB) + {pngLoaded} RGBA32 ({pngGpuBytes / 1048576f:F1} MB) = {(astcGpuBytes + pngGpuBytes) / 1048576f:F1} MB GPU vs {equivRgbaBytes / 1048576f:F1} MB uncompressed | Unity TexMem={Texture.currentTextureMemory / 1048576f:F1} MB, Alloc={UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / 1048576f:F1} MB");
+                long totalGpuBytes = astcGpuBytes + dxtGpuBytes + rgbaGpuBytes;
+                Debug.Log($"[CogVR] Textures loaded: {astcLoaded} ASTC ({astcGpuBytes / 1048576f:F1} MB) + {dxtLoaded} DXT ({dxtGpuBytes / 1048576f:F1} MB) + {rgbaLoaded} RGBA32 ({rgbaGpuBytes / 1048576f:F1} MB) = {totalGpuBytes / 1048576f:F1} MB GPU vs {equivRgbaBytes / 1048576f:F1} MB uncompressed | Unity TexMem={Texture.currentTextureMemory / 1048576f:F1} MB, Alloc={UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / 1048576f:F1} MB");
             }
 
             // 2. Load Binary Meshes (time-sliced)
