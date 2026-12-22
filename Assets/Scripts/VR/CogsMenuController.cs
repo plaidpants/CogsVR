@@ -278,6 +278,151 @@ namespace CogVR.VR
 
         public bool IsRunning { get; private set; }
         public CogsGameMode Mode => _mode;
+        public bool IsTransitioning
+        {
+            get
+            {
+                if (_clock < _lockedUntil || _timeline.Count > 0) return true;
+                if (IsFrameMoving(_entry) || IsFrameMoving(_menu) ||
+                    IsFrameMoving(_howto) || IsFrameMoving(_howtoMenu) ||
+                    IsFrameMoving(_options) || IsFrameMoving(_optionsMenu) ||
+                    IsFrameMoving(_select) || IsFrameMoving(_debrief) ||
+                    IsFrameMoving(_success) || IsFrameMoving(_fail) ||
+                    IsFrameMoving(_hud) || IsFrameMoving(_hudUpper) || IsFrameMoving(_hudLower) ||
+                    IsFrameMoving(_hudTimer) || IsFrameMoving(_hudCounter) ||
+                    IsFrameMoving(_hudPause) || IsFrameMoving(_hudQuit))
+                    return true;
+                for (int i = 0; i < _logos.Count; i++)
+                    if (IsFrameMoving(_logos[i])) return true;
+                if (_activeSet >= 0 && _activeSet < _sets.Length && _sets[_activeSet] != null)
+                {
+                    var s = _sets[_activeSet];
+                    if (IsFrameMoving(s.Details) || IsFrameMoving(s.Awards) || IsFrameMoving(s.Text))
+                        return true;
+                }
+                return false;
+            }
+        }
+        private static bool IsFrameMoving(CogsUiWidget w) => w != null && w.IsAnimating;
+        public string CurrentScreenKey => _screen.ToString();
+        public bool IsGameplayScreen => _screen == MenuScreen.Hud || _screen == MenuScreen.Pause;
+
+        /// <summary>
+        /// Scrolls the puzzle select list from a PC/Editor mouse wheel delta.
+        /// Returns true if the select screen is active (consuming the scroll input).
+        /// </summary>
+        public bool TryScrollSelectList(float scrollY)
+        {
+            if (!IsRunning || _screen != MenuScreen.Select) return false;
+            if (_scroller != null && CanClick(MenuScreen.Select))
+                _scroller.Nudge(scrollY > 0f ? -1 : 1);
+            return true;
+        }
+
+        /// <summary>
+        /// Computes world-space bounds of the important elements for the current screen so the
+        /// PC/Editor camera can frame them cleanly (leaving long support bars and the outer iris mostly offscreen).
+        /// </summary>
+        public bool TryGetDesktopFocusBounds(
+            bool hasFrozenPuzzle,
+            Bounds frozenPuzzleBounds,
+            out Bounds bounds,
+            out float padding)
+        {
+            bounds = default;
+            padding = 1.18f;
+            if (!IsRunning || _rig == null || !_rig.IsBuilt) return false;
+
+            Bounds b = default;
+            bool any = false;
+            void Encapsulate(Transform root)
+            {
+                if (root == null || !root.gameObject.activeInHierarchy) return;
+                var renderers = root.GetComponentsInChildren<Renderer>(false);
+                for (int i = 0; i < renderers.Length; i++)
+                {
+                    var r = renderers[i];
+                    if (r == null || !r.enabled) continue;
+                    if (!any) { b = r.bounds; any = true; }
+                    else b.Encapsulate(r.bounds);
+                }
+            }
+
+            switch (_screen)
+            {
+                case MenuScreen.Intro:
+                case MenuScreen.Challenge:
+                    // Wooden button plates + COGS gear logo (excludes the wide outer horizontal bar of _entry)
+                    Encapsulate(_menu?.Tf);
+                    foreach (var l in _logos) Encapsulate(l?.Tf);
+                    padding = 1.18f;
+                    break;
+
+                case MenuScreen.Select:
+                    // Scroll list + Back/Play + header counter + Details/Awards wooden cards
+                    // (excludes the tall top vertical pole on uiSelect and the right-hand uiDetailsShaft)
+                    Encapsulate(_rig.Find(PSelect + "/uiScrollLevelBase"));
+                    Encapsulate(_rig.Find(PSelect + "/uiButtonBackBase"));
+                    Encapsulate(_rig.Find(PSelect + "/uiButtonPlayBase"));
+                    Encapsulate(_rig.Find(PSelect + "/uiCounterCogsBase"));
+                    Encapsulate(_rig.Find(PSelect + "/uiSliderSelectBase"));
+                    if (_activeSet >= 0 && _activeSet < _sets.Length && _sets[_activeSet] != null)
+                    {
+                        Encapsulate(_sets[_activeSet].Text?.Tf);
+                        Encapsulate(_sets[_activeSet].AwardsRoot);
+                    }
+                    padding = 1.22f;
+                    break;
+
+                case MenuScreen.Howto:
+                case MenuScreen.HowtoP2:
+                    Encapsulate(_howtoMenu?.Tf);
+                    padding = 1.18f;
+                    break;
+
+                case MenuScreen.Options:
+                    Encapsulate(_optionsMenu?.Tf);
+                    padding = 1.18f;
+                    break;
+
+                case MenuScreen.Hud:
+                case MenuScreen.Pause:
+                    // Frozen initial puzzle bounds + timer/moves/pause tower (excludes outer iris ring)
+                    if (hasFrozenPuzzle)
+                    {
+                        b = frozenPuzzleBounds;
+                        any = true;
+                    }
+                    Encapsulate(_hudTimer?.Tf);
+                    Encapsulate(_hudCounter?.Tf);
+                    Encapsulate(_hudPause?.Tf);
+                    Encapsulate(_hudQuit?.Tf);
+                    Encapsulate(_hudClock);
+                    padding = 1.15f;
+                    break;
+
+                case MenuScreen.Debrief:
+                    Encapsulate(_debrief?.Tf);
+                    padding = 1.18f;
+                    break;
+
+                case MenuScreen.ChallengeSuccess:
+                    Encapsulate(_success?.Tf);
+                    padding = 1.18f;
+                    break;
+
+                case MenuScreen.ChallengeFail:
+                    Encapsulate(_fail?.Tf);
+                    padding = 1.18f;
+                    break;
+
+                default:
+                    return false;
+            }
+
+            bounds = b;
+            return any && b.size.sqrMagnitude > 1e-4f;
+        }
 
         private CogsMechanicalUiRig _rig;
         private CogsAssetLibrary _lib;
@@ -1621,10 +1766,13 @@ namespace CogVR.VR
 
         private void ApplyVolumes()
         {
-            // Effects scale everything through the listener; music is compensated so its
-            // own dial stays independent (PuzzleBoard multiplies its music source by this).
-            AudioListener.volume = _fxVolume;
-            PuzzleBoard.MusicVolumeScale = _fxVolume > 0.001f ? Mathf.Min(_musicVolume / _fxVolume, 4f) : 0f;
+            // The two dials are independent: the listener stays at full volume, both music sources
+            // follow the music dial every frame, and every effect is scaled by the effects dial
+            // where it plays (PuzzleBoard.FxVolume). Before, the effects dial set the listener and
+            // the music made up for it only up to 4x, so low effects pulled the music down too.
+            AudioListener.volume = 1f;
+            PuzzleBoard.MusicVolumeScale = _musicVolume;
+            PuzzleBoard.FxVolume = _fxVolume;
         }
 
         // ---------------------------------------------------------------- puzzle select
@@ -2138,6 +2286,8 @@ namespace CogVR.VR
             if (_board != null && _board.IsAutoSolving) _board.StopAutoSolver();
             At(100, () =>
             {
+                // Pressed just as a challenge ran out (time or moves): the fail panel takes over.
+                if (_levelEnding) return;
                 PlayPauseAnims(true);
                 SendBoardBack();
                 ShowDetails(_level);
@@ -2580,7 +2730,7 @@ namespace CogVR.VR
         private void Sfx(string clipName, float volume = 0.8f)
         {
             var clip = _lib != null ? _lib.ResolveAudio(clipName) : null;
-            if (clip != null && _audio != null) _audio.PlayOneShot(clip, volume);
+            if (clip != null && _audio != null) _audio.PlayOneShot(clip, volume * _fxVolume);
         }
 
         private void SfxAt(float ms, string clipName) => At(ms, () => Sfx(clipName));

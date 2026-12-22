@@ -102,7 +102,9 @@ namespace CogVR.VR
                 for (int i = 1; i < renderers.Length; i++)
                     bounds.Encapsulate(renderers[i].bounds);
 
-                float camZ = Camera.main != null ? Camera.main.transform.position.z : 0f;
+                float camZ = PCDebugInput.IsDesktopMode
+                    ? PCDebugInput.DesktopPuzzleAnchorZ
+                    : (Camera.main != null ? Camera.main.transform.position.z : 0f);
                 float currentClosestDist = bounds.min.z - camZ;
                 transform.position += Vector3.forward * (closestDistance - currentClosestDist);
             }
