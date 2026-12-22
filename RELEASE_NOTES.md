@@ -1,5 +1,48 @@
 # CogsVR Release Notes
 
+## v0.3.0
+
+New puzzles generated from the ones you've solved, on-device ASTC texture compression for Quest,
+steampunk VR controllers, a Gold-tier multi-tile solver, and polished PC/Editor framing. As before,
+everything is built at runtime from your own copy of *Cogs*; nothing from the game ships in this
+repository or the APK.
+
+### New features
+- **Generate Puzzle:** create fresh playable puzzles derived from levels you have already solved.
+- **Steampunk VR controllers & haptics:** Quest controller models styled in brass/wood from your
+  *Cogs* textures, a brass pointer ray, and haptic feedback on button hovers and presses.
+- **Original fonts & stage polish:** uses *Cogs*' own TrueType fonts on the menu plates, curves the
+  puzzle-select list to match the scroll, and aligns the stage with the player.
+
+### Performance (Quest & PC)
+- **On-device ASTC texture compression (Quest):** imported textures are compressed once during
+  import using ARM `astc-encoder` (NEON-accelerated `libastcenc_cogvr.so`, Apache-2.0) into a
+  cached `.cgastc` format (ASTC 4×4 for normal maps & fine UI detail, ASTC 6×6 for colour maps &
+  backdrops; CPU-readback font/parchment textures stay uncompressed). Cuts Quest texture GPU memory
+  and bandwidth by ~6–8× and speeds up subsequent launches via `Texture2D.LoadRawTextureData`.
+- **Fast DXT compression (PC/Editor):** compresses eligible cached PNGs via `Texture2D.Compress(false)`
+  on desktop while dropping their CPU copies.
+
+### Solver & scoring
+- **Multi-tile Gold & Challenge solver:** searches collinear multi-tile pushes directly, achieving
+  Gold-star move counts on all 51 Inventor levels and ≤ 10 moves on all 51 Moves Challenge levels.
+- **Fixed Time/Move Gold targets:** `LevelInfoParser` previously had the Time and Move medal columns
+  swapped compared to `levelInfo.txt`; HUD targets and medal awards now match the original game.
+- **Fixed dynamic chime matching** on symmetric hammer layouts (such as *Moving Targets*).
+
+### Fixes & PC/Editor improvements
+- **Independent music & effects volume** controls in Options, and pause can no longer open just as a
+  challenge ends.
+- **Machine pauses cleanly** while paused, plus VR/OpenXR rendering and resource-cleanup fixes.
+- **Smooth PC/Editor camera framing:** automatically frames each menu screen and the initial
+  puzzle + timer tower after menu motion settles (without moving when you zoom the puzzle during
+  play), and the mouse scroll wheel now scrolls the puzzle-select list.
+
+### Installing
+Same as before. Sideload `CogsVR.apk`, copy your Steam `Cogs_Data` folder to
+`/sdcard/Android/data/com.SwivelChairGames.CogsVR/files/Cogs_Data`, and launch. This version bumps
+the cache (`v14`) and will re-import and ASTC-compress your *Cogs* textures once on first launch.
+
 ## v0.2.0
 
 The original game's mechanical menus, rebuilt in VR, plus the challenge modes, a dark stage

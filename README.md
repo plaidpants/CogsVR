@@ -9,8 +9,8 @@ Play all **51 original 2D and 3D steampunk contraptions**—flat boards, two-sid
 ---
 
 ## Features
-- **All 51 Original Puzzles:** Full simulation of meshing single & compound gear trains (2:1, 1:2, 1:3, 3:1, internal ring gears), pressurized multi-color steam & color-mixing pipes, flame thrusters, inflating balloons, propellers, rockets, jack-in-the-box, musical peg-and-hammer chimes, and the scrolling parchment End Credits.
-- **On-Device Runtime Importer:** Drop your Steam `Cogs_Data` folder onto your Quest once—on first launch, CogsVR extracts puzzles, localization text, 3D meshes, textures/normal maps, prefab materials, and FMOD audio on a background thread (keeping VR head tracking smooth) and caches them locally for fast subsequent startups.
+- **All 51 Original Puzzles + Generate Puzzle:** Full simulation of meshing single & compound gear trains (2:1, 1:2, 1:3, 3:1, internal ring gears), pressurized multi-color steam & color-mixing pipes, flame thrusters, inflating balloons, propellers, rockets, jack-in-the-box, musical peg-and-hammer chimes, the scrolling parchment End Credits, plus a **Generate Puzzle** mode that creates new puzzles from ones you've solved.
+- **On-Device Runtime Importer with ASTC Compression:** Drop your Steam `Cogs_Data` folder onto your Quest once—on first launch, CogsVR extracts puzzles, localization text, 3D meshes, textures/normal maps (compressed on-device to ASTC with ARM `astc-encoder` for ~6–8× lower Quest GPU memory), prefab materials, and FMOD audio on a background thread (keeping VR head tracking smooth) and caches them locally for fast subsequent startups.
 - **3D Spatialized Steampunk Audio:** Chime bells, steam/fire nozzles, meshing gears, tile slides, and clanks emit from their 3D world positions on the contraption, paired with original background music (automatically muted on musical chime levels).
 - **The Original Mechanical Menus in VR:** The main menu, How to Play, Options, the puzzle-select scroll, details and awards cards, the timer-tower HUD, pause stack, results debrief and challenge panels, rebuilt at runtime from your own `Cogs_Data` and driven by the original animations, with rolling number drums, bronze/silver/gold award cogs, the ten-star meter and Master Mechanic.
 - **Time & Moves Challenges:** Each with its own starting layouts, a run-down clock and its own best-time/moves records.
@@ -62,5 +62,5 @@ Play all **51 original 2D and 3D steampunk contraptions**—flat boards, two-sid
 
 ## Credits & Open-Source Libraries
 - **Original Game:** *Cogs* by Lazy 8 Studios (all original game assets belong to their respective copyright holders).
-- **Runtime Asset Extraction:** [AssetsTools.NET](https://github.com/nesrak1/AssetsTools.NET), [AssetRipper.TextureDecoder](https://github.com/AssetRipper/TextureDecoder), [Fmod5Sharp](https://github.com/SamboyCoding/Fmod5Sharp), and [StbImageWriteSharp](https://github.com/StbSharp/StbImageWriteSharp).
+- **Runtime Asset Extraction & Compression:** [AssetsTools.NET](https://github.com/nesrak1/AssetsTools.NET), [AssetRipper.TextureDecoder](https://github.com/AssetRipper/TextureDecoder), [ARM astc-encoder](https://github.com/ARM-software/astc-encoder), [Fmod5Sharp](https://github.com/SamboyCoding/Fmod5Sharp), and [StbImageWriteSharp](https://github.com/StbSharp/StbImageWriteSharp).
 - **Full list and licenses:** every bundled library, its version and license is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
