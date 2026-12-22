@@ -100,8 +100,14 @@ namespace CogVR.Simulation
         private AudioSource _musicSource;
         private const float MusicBaseVolume = 0.22f;
 
-        /// <summary>Music level from the Options menu (CogsMenuController), applied every frame.</summary>
+        /// <summary>Music dial (0-1) from the Options menu (CogsMenuController), applied every frame.</summary>
         public static float MusicVolumeScale = 1f;
+
+        /// <summary>
+        /// Effects dial (0-1) from the Options menu. Every sound other than the music is scaled by it
+        /// where it is played, so the two dials are independent (the listener stays at full volume).
+        /// </summary>
+        public static float FxVolume = 1f;
         private AudioClip[] _steamLoopClips;
         private AudioClip _fireLoopClip;
         private AudioClip[] _slideClips;
@@ -356,7 +362,7 @@ namespace CogVR.Simulation
                     if (_gearLoopSource != null)
                     {
                         _gearLoopSource.transform.position = transform.position;
-                        _gearLoopSource.volume = 0.28f * ramp;
+                        _gearLoopSource.volume = 0.28f * ramp * FxVolume;
                     }
                 }
             }
@@ -1118,7 +1124,7 @@ namespace CogVR.Simulation
 
                 AudioClip clip = ResolveChimeClip(notes[idx].soundId);
                 if (clip != null && _uiAudioSource != null)
-                    _uiAudioSource.PlayOneShot(clip, 0.95f);
+                    _uiAudioSource.PlayOneShot(clip, 0.95f * FxVolume);
                 OnChimeStruck?.Invoke(notes[idx].soundId);
                 idx++;
             }
@@ -3422,7 +3428,7 @@ namespace CogVR.Simulation
             }
             _sfxPoolCursor = (_sfxPoolCursor + 1) % _sfxPool.Length;
             src.transform.position = worldPos;
-            src.PlayOneShot(clip, volume);
+            src.PlayOneShot(clip, volume * FxVolume);
         }
 
         private void PlayRandomClipAt(AudioClip[] clips, Vector3 worldPos, float volume = 1f)
@@ -3699,7 +3705,7 @@ namespace CogVR.Simulation
                 }
                 if (spinning > 0)
                     _gearLoopSource.transform.position = centroid / spinning;
-                _gearLoopSource.volume = spinning > 0 ? Mathf.Clamp01(0.12f + spinning * 0.05f) : 0f;
+                _gearLoopSource.volume = spinning > 0 ? Mathf.Clamp01(0.12f + spinning * 0.05f) * FxVolume : 0f;
             }
         }
 
@@ -3971,7 +3977,7 @@ namespace CogVR.Simulation
                 {
                     if (kv.Value.go == null) continue;
                     var src = kv.Value.go.GetComponent<AudioSource>();
-                    if (src != null) src.volume = perEmitterVol;
+                    if (src != null) src.volume = perEmitterVol * FxVolume;
                 }
             }
             return leaks;
@@ -4083,9 +4089,9 @@ namespace CogVR.Simulation
                 if (_uiAudioSource != null)
                 {
                     if (_jackTransform != null && _jackPopClip != null)
-                        _uiAudioSource.PlayOneShot(_jackPopClip);
+                        _uiAudioSource.PlayOneShot(_jackPopClip, FxVolume);
                     else if (solveClip != null)
-                        _uiAudioSource.PlayOneShot(solveClip);
+                        _uiAudioSource.PlayOneShot(solveClip, FxVolume);
                 }
                 if (_hasRocket && _rocketIgniteClip != null)
                     Play3DOneShotAt(_rocketIgniteClip, transform.position, 0.9f);
@@ -4331,7 +4337,7 @@ namespace CogVR.Simulation
                 emitSrc.minDistance = 0.15f;
                 emitSrc.maxDistance = 3.5f;
                 emitSrc.rolloffMode = AudioRolloffMode.Logarithmic;
-                emitSrc.volume = 0.35f;
+                emitSrc.volume = 0.35f * FxVolume;
                 emitSrc.time = UnityEngine.Random.Range(0f, loopClip.length);
                 emitSrc.Play();
             }

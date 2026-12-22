@@ -414,7 +414,7 @@ namespace CogVR.VR
         private void PlayButtonSfx()
         {
             var clip = assetLibrary != null ? assetLibrary.ResolveAudio("buttonPress") : null;
-            if (clip != null && _uiAudioSource != null) _uiAudioSource.PlayOneShot(clip, 0.7f);
+            if (clip != null && _uiAudioSource != null) _uiAudioSource.PlayOneShot(clip, 0.7f * PuzzleBoard.FxVolume);
         }
 
         private void HandleMovesChanged(int moves)
@@ -511,7 +511,7 @@ namespace CogVR.VR
 
                 // With the mechanical menu the debrief plays its own award chimes.
                 var clip = menu ? null : assetLibrary.ResolveAudio(awardClipName);
-                if (clip != null && _uiAudioSource != null) _uiAudioSource.PlayOneShot(clip, 0.8f);
+                if (clip != null && _uiAudioSource != null) _uiAudioSource.PlayOneShot(clip, 0.8f * PuzzleBoard.FxVolume);
             }
 
             if (statusText != null)
