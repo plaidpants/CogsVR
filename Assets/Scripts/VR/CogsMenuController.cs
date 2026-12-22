@@ -74,7 +74,7 @@ namespace CogVR.VR
             if (levels == null) return 0;
             foreach (var e in levels)
             {
-                if (!IsDone(e)) continue;
+                if (e == null || e.IsGenerated || !IsDone(e)) continue;   // generated puzzles don't unlock levels
                 total += StarCount(e);
                 if (ChallengeBest(e, CogsGameMode.Time) >= 0) total += 3;
                 if (ChallengeBest(e, CogsGameMode.Moves) >= 0) total += 3;
@@ -138,6 +138,7 @@ namespace CogVR.VR
         private static readonly Dictionary<string, string> LabelKeys = new Dictionary<string, string>
         {
             { "TextInventorMode", "strInventorMode" }, { "TextChallengeMode", "strChallengeMode" },
+            { "TextGeneratePuzzle", "strGeneratePuzzle" },
             { "TextHowTo", "strHowTo" }, { "TextOptions", "strOptions" }, { "TextQuit", "strQuit" },
             { "TextModeTime", "strTimeMode" }, { "TextModeMoves", "strMovesMode" },
             { "TextDescriptionTime", "strTimeDescription" }, { "TextDescriptionMoves", "strMovesDescription" },
@@ -172,6 +173,7 @@ namespace CogVR.VR
         {
             { "TextAwardChallengeBest", new Vector4(9.24f, 2.23f, 9.19f, 2.24f) },
             { "TextChallengeMode", new Vector4(8.68f, 2.23f, 8.61f, 2.3f) },
+            { "TextGeneratePuzzle", new Vector4(8.68f, 2.23f, 8.61f, 2.3f) },
             { "TextDescriptionMoves", new Vector4(8.87f, 1.46f, 8.77f, 1.23f) },
             { "TextDescriptionTime", new Vector4(8.79f, 1.46f, 8.82f, 1.23f) },
             { "TextDetails", new Vector4(8.16f, 1.22f, 8.12f, 1.03f) },
@@ -254,7 +256,8 @@ namespace CogVR.VR
         // Fallback words if a key is missing from the player's stringLibrary.
         private static readonly Dictionary<string, string> FallbackText = new Dictionary<string, string>
         {
-            { "strInventorMode", "INVENTOR MODE" }, { "strChallengeMode", "CHALLENGE MODE" }, { "strHowTo", "HOW TO PLAY" },
+            { "strInventorMode", "INVENTOR MODE" }, { "strChallengeMode", "CHALLENGE MODE" },
+            { "strGeneratePuzzle", "Generate Puzzle" }, { "strHowTo", "HOW TO PLAY" },
             { "strOptions", "OPTIONS" }, { "strQuit", "QUIT" }, { "strTimeMode", "TIME" }, { "strMovesMode", "MOVES" },
             { "strMainMenu", "MAIN MENU" }, { "strSelectPuzzle", "SELECT PUZZLE" }, { "strBack", "BACK" },
             { "strPlay", "PLAY" }, { "strAwards", "AWARDS" }, { "strOverview", "OVERVIEW" }, { "strBestTime", "BEST TIME" },
@@ -520,6 +523,7 @@ namespace CogVR.VR
 
             // Layout that needs the scene pose (bounds of the scroll sheet) is measured first,
             // while everything is still active and where the original scene put it.
+            ExtendMainMenu();   // before anything measures or copies the menu panel
             BuildLabels();
             BuildFrames();
             BuildButtons();
@@ -905,7 +909,7 @@ namespace CogVR.VR
         /// <summary>Starts the built-in solver on the current board, or stops it if it is running.</summary>
         private void ToggleSolver()
         {
-            if (_board == null || _board.IsSolved) return;
+            if (_board == null || _board.IsSolved || _board.IsGeneratingScramble) return;
             if (_board.IsAutoSolving) _board.StopAutoSolver();
             else _board.SolvePuzzleForTesting();
         }
@@ -922,6 +926,10 @@ namespace CogVR.VR
             // Main menu (front of the menu plate)
             Button(PMenu + "/uiButtonStartBase/buttonRound start", OnStart, MenuScreen.Intro);
             Button(PMenu + "/uiButtonChallengeBase/buttonRound challenge", OnChallenge, MenuScreen.Intro);
+            // The Generate Puzzle button is a copy made at runtime, so it isn't in the rig's path table.
+            var generate = _generateRow != null ? _generateRow.Find("buttonRound generate") : null;
+            if (generate != null)
+                ButtonAt(generate, _ => OnGenerate(), 900f, MenuScreen.Intro);
             Button(PMenu + "/uiButtonHowToBase/buttonRound howto", OnHowto, MenuScreen.Intro);
             Button(PMenu + "/uiButtonOptionsBase/buttonRound options", OnOptions, MenuScreen.Intro);
             Button(PMenu + "/uiButtonQuitBase/buttonRound quit", OnQuit, MenuScreen.Intro);
@@ -1440,7 +1448,8 @@ namespace CogVR.VR
                 SetAward(AwardPart(set, "award done"), done ? 3 : 0);
                 SetAward(AwardPart(set, "award time"), done ? CogsProgress.TimeScore(e, CogsProgress.BestTime(e)) : 0);
                 SetAward(AwardPart(set, "award moves"), done ? CogsProgress.MovesScore(e, CogsProgress.BestMoves(e)) : 0);
-                stars = CogsProgress.StarCount(e);
+                // Generated puzzles earn the award cogs but no stars (stars unlock levels).
+                stars = e != null && e.IsGenerated ? 0 : CogsProgress.StarCount(e);
             }
             else
             {
@@ -1451,7 +1460,7 @@ namespace CogVR.VR
                 SetAward(AwardPart(set, "award moves"), won && _mode == CogsGameMode.Moves ? 3 : 0);
                 set.Best?.Set(won ? best : -1);
                 set.Best?.Rollback(4.5f);
-                stars = won ? 3 : 0;
+                stars = won && (e == null || !e.IsGenerated) ? 3 : 0;
             }
             for (int i = 0; i < 10; i++)
             {
@@ -1555,6 +1564,10 @@ namespace CogVR.VR
             _challengeButtonRenderer = challenge != null ? challenge.GetComponentInChildren<MeshRenderer>(true) : null;
             var plain = start != null ? start.GetComponentInChildren<MeshRenderer>(true) : null;
             if (plain != null) _plainButtonMaterials = plain.sharedMaterials;
+            // Generate Puzzle is a copy of the Challenge button, padlock material and all: it is
+            // never locked (it just shakes when nothing has been solved yet).
+            var generate = _generateRow != null ? _generateRow.GetComponentInChildren<MeshRenderer>(true) : null;
+            if (generate != null && _plainButtonMaterials != null) generate.sharedMaterials = _plainButtonMaterials;
         }
 
         private void MainMenuIntro()
@@ -1596,6 +1609,80 @@ namespace CogVR.VR
                 Sfx("frameFlip");
                 _screen = MenuScreen.Challenge;
             });
+        }
+
+        // ---- Generate Puzzle: a new puzzle from one already solved, added to the end of the list
+
+        private Transform _generateRow;
+
+        private void ExtendMainMenu()
+        {
+            if (_gm != null && !_gm.GeneratedPuzzlesEnabled) return;   // the original menu
+            try
+            {
+                var entry = _rig.Find(PEntry);
+                var menu = _rig.Find(PMenu);
+                if (CogsMenuPanelExtender.Extend(entry, menu))
+                    _generateRow = CogsMenuPanelExtender.AddGenerateRow(entry, menu);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[CogVR] Main menu not extended for Generate Puzzle: " + ex.Message);
+            }
+        }
+
+        private void OnGenerate()
+        {
+            var template = PickGenerateTemplate();
+            if (template == null || _lib == null)
+            {
+                // Nothing solved yet to build on: the panel shakes, like Challenge Mode when locked.
+                At(100, () =>
+                {
+                    _menu.Play(Clip("animChallengeModeLocked"));
+                    Sfx("clank");
+                });
+                return;
+            }
+            var rec = CogsGeneratedPuzzles.Create(template, UnityEngine.Random.Range(1, int.MaxValue));
+            _lib.Levels.Add(CogsGeneratedPuzzles.MakeEntry(rec, template));
+            _selection = _lib.Levels.Count - 1;
+            Debug.Log($"[CogVR] Generated puzzle '{template.Title} #{rec.number}' (id {rec.id}) from level {template.Id}.");
+            At(100, MainMenuExtro);
+            At(800, () => EnterSelect(CogsGameMode.Basic));
+        }
+
+        /// <summary>
+        /// A puzzle the player has solved at least once (End Credits aside), picked at random,
+        /// favouring templates with fewer generated puzzles so far.
+        /// </summary>
+        private LevelEntry PickGenerateTemplate()
+        {
+            var levels = Levels;
+            if (levels == null) return null;
+            var pool = new List<(LevelEntry entry, float weight)>();
+            float total = 0f;
+            foreach (var e in levels)
+            {
+                if (e == null || e.IsGenerated || !CogsProgress.IsDone(e) || IsCreditsLevel(e)) continue;
+                float w = 1f / (1 + CogsGeneratedPuzzles.CountFrom(e.Id));
+                pool.Add((e, w));
+                total += w;
+            }
+            if (pool.Count == 0) return null;
+            float r = UnityEngine.Random.value * total;
+            foreach (var (entry, weight) in pool)
+            {
+                r -= weight;
+                if (r <= 0f) return entry;
+            }
+            return pool[pool.Count - 1].entry;
+        }
+
+        private static bool IsCreditsLevel(LevelEntry e)
+        {
+            return (e.PuzzlePath ?? string.Empty).IndexOf("credit", StringComparison.OrdinalIgnoreCase) >= 0
+                || (e.Title ?? string.Empty).IndexOf("credit", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private void OnChallengeBack()
@@ -1933,7 +2020,9 @@ namespace CogVR.VR
         // put it, hides it, and locks it; unpause returns it to exactly that spot.
 
         private const float BoardSlideMs = 700f;
-        private const float MaxPushBehindIris = 1.0f;   // metres; also keeps it inside the thumbstick range
+        // Metres. The desktop view places puzzles from a fixed anchor, which can leave them more
+        // than a metre in front of the iris; the thumbstick reaches 2.2 m back, so this stays inside it.
+        private const float MaxPushBehindIris = 2.0f;
         private Transform _boardTf;
         private PuzzleBoxManipulator _manip;
         private Vector3 _slideFrom, _slideTo;
@@ -1973,7 +2062,10 @@ namespace CogVR.VR
                 else b.Encapsulate(r.bounds);
             }
             if (!any) return 0f;
-            return Mathf.Clamp(irisZ + 0.12f - b.min.z, 0f, MaxPushBehindIris);
+            float push = irisZ + 0.12f - b.min.z;
+            if (push > MaxPushBehindIris)
+                Debug.LogWarning($"[CogVR] Puzzle is {push:F2} m in front of the iris; moving it back only {MaxPushBehindIris:F1} m.");
+            return Mathf.Clamp(push, 0f, MaxPushBehindIris);
         }
 
         /// <summary>A freshly built puzzle: place it just behind the iris, where it starts.</summary>
@@ -2120,6 +2212,16 @@ namespace CogVR.VR
                 r.enabled = false;
                 _hiddenRenderers.Add(r);
             }
+        }
+
+        /// <summary>
+        /// A generated puzzle is being made: the board was built (from the original) in front of the
+        /// iris, so keep it out of sight until OnLevelBuilt stages the finished one behind the iris.
+        /// </summary>
+        public void HideBoardWhilePreparing()
+        {
+            _awaitingBoard = true;
+            HideBoardRenderers();
         }
 
         private void ShowBoardRenderers()
@@ -2283,6 +2385,8 @@ namespace CogVR.VR
                 show?.Invoke();
                 return;
             }
+            // A generated puzzle is still being made behind the iris: nothing to pause yet.
+            if (_awaitingBoard || (_board != null && _board.IsGeneratingScramble)) return;
             if (_board != null && _board.IsAutoSolving) _board.StopAutoSolver();
             At(100, () =>
             {
@@ -2469,10 +2573,11 @@ namespace CogVR.VR
             var panel = _rig.Find(PSuccess);
             if (panel != null)
             {
+                bool generated = LevelAt(_selection) != null && LevelAt(_selection).IsGenerated;
                 foreach (string part in new[] { "award", "star 0", "star 1", "star 2" })
                 {
                     var tf = panel.Find(part);
-                    if (tf != null) tf.gameObject.SetActive(!solverUsed);
+                    if (tf != null) tf.gameObject.SetActive(!solverUsed && (part == "award" || !generated));
                 }
             }
             HideDetails();

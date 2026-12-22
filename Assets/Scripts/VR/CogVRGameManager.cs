@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using CogVR.CogsData;
 using CogVR.Simulation;
 using TMPro;
@@ -18,9 +19,12 @@ namespace CogVR.VR
         [SerializeField] private bool autoPlayLevels;
         [Tooltip("Show the Solve button (built-in solver) on the timer tower.")]
         [SerializeField] private bool showSolveButton = true;
+        [Tooltip("Generated puzzles: the Generate Puzzle button on the main menu (its panel one row taller) and the puzzles it made in the list. Off: the original menu and list; generated puzzles are kept for when it's back on. Read at start.")]
+        [SerializeField] private bool enableGeneratedPuzzles = true;
         [Tooltip("Which controller model to show. Auto matches the headset; pick one to try controllers you don't have (can be changed while playing).")]
         [SerializeField] private CogVRControllerModel controllerModel = CogVRControllerModel.Auto;
         public bool ShowSolveButton => showSolveButton;
+        public bool GeneratedPuzzlesEnabled => enableGeneratedPuzzles;
         public bool SolverRunsCount => solverRunsCount;
         public bool AutoPlayLevels => autoPlayLevels;
 
@@ -119,6 +123,7 @@ namespace CogVR.VR
             }
 
             if (_resetBtnLabel != null) _resetBtnLabel.text = "Reset";
+            CogsGeneratedPuzzles.Enabled = enableGeneratedPuzzles;
             yield return assetLibrary.LoadLevelCatalog(() =>
             {
                 if (assetLibrary.Levels.Count > 0)
@@ -341,14 +346,91 @@ namespace CogVR.VR
                     return;
                 if (puzzle != null && puzzleBoard != null)
                 {
+                    // A generated puzzle has its own pieces and scrambles once they have been made;
+                    // until then it is built as the original (out of sight) for the generator.
+                    var rec = entry.Generated;
+                    int kind = (int)PuzzleBoard.ScrambleChoice;
+                    bool generate = rec != null && !rec.HasScramble(kind);
+                    if (rec != null && !generate)
+                    {
+                        CogsGeneratedPuzzles.ApplyPieces(puzzle, rec.pieces);
+                        ApplyGeneratedScrambles(puzzle, rec);
+                    }
                     puzzleBoard.BuildPuzzle(puzzle);
                     CogVRBackdrop.Show(assetLibrary, puzzle.Background);
-                    if (_playTuneBtnGo != null)
-                        _playTuneBtnGo.SetActive(puzzleBoard.HasTargetTune);
-                    if (boxManipulator != null) boxManipulator.ResetPoseToDistance(1.0f);
-                    if (MenuActive) _menu.OnLevelBuilt();
+                    if (generate)
+                    {
+                        // First time in this mode: make it now, behind the closed iris.
+                        StartCoroutine(GenerateThenReveal(entry, rec, puzzle, kind, gen));
+                        return;
+                    }
+                    FinishLevelBuilt();
                 }
             }));
+        }
+
+        private void FinishLevelBuilt()
+        {
+            if (_playTuneBtnGo != null)
+                _playTuneBtnGo.SetActive(puzzleBoard.HasTargetTune);
+            if (boxManipulator != null) boxManipulator.ResetPoseToDistance(1.0f);
+            if (MenuActive) _menu.OnLevelBuilt();
+        }
+
+        private const float PreparingPanelDistance = 0.8f;
+
+        /// <summary>True while a generated puzzle's scramble is being made (before the iris opens).</summary>
+        public bool IsPreparingLevel { get; private set; }
+
+        private static void ApplyGeneratedScrambles(PuzzleData puzzle, GeneratedPuzzleRecord rec)
+        {
+            int n = puzzle.Tiles.Count;
+            if (rec.scramble != null && rec.scramble.Length == n) puzzle.Scramble = new List<int>(rec.scramble);
+            if (rec.scrambleTime != null && rec.scrambleTime.Length == n) puzzle.ScrambleTime = new List<int>(rec.scrambleTime);
+            if (rec.scrambleMoves != null && rec.scrambleMoves.Length == n) puzzle.ScrambleMoves = new List<int>(rec.scrambleMoves);
+        }
+
+        /// <summary>
+        /// The template is built (hidden) with its own scramble for this mode; the board picks the
+        /// piece swaps (the first time) and makes a new scramble about as hard, both are kept, and
+        /// the puzzle is rebuilt from them.
+        /// </summary>
+        private System.Collections.IEnumerator GenerateThenReveal(LevelEntry entry, GeneratedPuzzleRecord rec, PuzzleData puzzle, int kind, int gen)
+        {
+            IsPreparingLevel = true;
+            if (MenuActive) _menu.HideBoardWhilePreparing();
+            // Nearer than usual, so it shows in front of the closed iris.
+            var panel = CogVRLoadingPanel.Create(PreparingPanelDistance);
+            panel.SetTitle("New Puzzle");
+            panel.Report($"Winding up {entry.Title}...", 0f);
+            bool choosePieces = !rec.PiecesDecided;
+            int[] pieces = rec.pieces != null && rec.pieces.Length > 0 ? rec.pieces : null;
+            int[] slots = null;
+            yield return puzzleBoard.GenerateScramble(rec.seed * 7919 + kind * 104729, pieces, choosePieces,
+                (p, s) => { pieces = p; slots = s; },
+                p => { if (panel != null) panel.Report($"Winding up {entry.Title}...", p); });
+            IsPreparingLevel = false;
+            if (panel != null) panel.Finish();
+
+            bool stillWanted = gen == _loadGeneration && puzzleBoard != null && puzzleBoard.gameObject.activeInHierarchy
+                               && puzzleBoard.CurrentPuzzle == puzzle;
+            if (!stillWanted) yield break;
+
+            if (slots != null && slots.Length == puzzle.Tiles.Count)
+            {
+                if (choosePieces) CogsGeneratedPuzzles.SetPieces(rec, pieces);
+                CogsGeneratedPuzzles.SetScramble(rec, kind, slots);
+                int swapped = CogsGeneratedPuzzles.ApplyPieces(puzzle, rec.pieces);
+                if (swapped > 0) Debug.Log($"[CogVR] '{entry.Title}': {swapped} pieces swapped.");
+                ApplyGeneratedScrambles(puzzle, rec);
+                puzzleBoard.BuildPuzzle(puzzle);
+            }
+            else
+            {
+                // Nothing kept: it is tried again next time. Play the original meanwhile.
+                Debug.LogWarning($"[CogVR] Couldn't make a new layout for '{entry.Title}'; playing the original's for now.");
+            }
+            FinishLevelBuilt();
         }
 
         private void RefreshHudTargets(LevelEntry entry)

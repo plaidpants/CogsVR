@@ -22,6 +22,10 @@ namespace CogVR.CogsData
         public string PuzzlePath;
         public string Title;
         public string HintText;
+
+        /// <summary>Set on puzzles made by Generate Puzzle (CogsGeneratedPuzzles); null on the originals.</summary>
+        public GeneratedPuzzleRecord Generated;
+        public bool IsGenerated => Generated != null;
     }
 
     /// <summary>

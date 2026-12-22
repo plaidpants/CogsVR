@@ -193,6 +193,7 @@ namespace CogVR.Simulation
         {
             // A disabled board loses its coroutines: stop the solver properly so it can't stay "running".
             if (_solveCoroutine != null || _solveCts != null) StopAutoSolver();
+            CancelGenerateScramble();
             MachineFrozen = false;
         }
 
@@ -384,6 +385,7 @@ namespace CogVR.Simulation
         public void BuildPuzzle(PuzzleData puzzle)
         {
             StopAutoSolver();
+            CancelGenerateScramble();
             StopTargetTuneSample();
             ClearBoard();
             CurrentPuzzle = puzzle;
@@ -888,6 +890,526 @@ namespace CogVR.Simulation
                 TileSlots = slots,
                 TuneReqs = BuildTuneRequirements(),
                 ScrambleMode = ScrambleChoice,
+            };
+        }
+
+        // ---------------------------------------------------------------- generated puzzles
+
+        /// <summary>True while GenerateScramble is searching (player slides wait, like during a solve).</summary>
+        public bool IsGeneratingScramble { get; private set; }
+
+        /// <summary>
+        /// Makes a new puzzle from the built one (the template, built with its own scramble for the
+        /// current ScrambleChoice): solves that scramble for the target length and the solved
+        /// layout; then, when <paramref name="choosePieces"/>, swaps a few pieces for others from
+        /// the same puzzle (see ChoosePieces) so it solves differently, and has the solver find
+        /// the new solved layout; then walks away from the solved layout with random legal pushes,
+        /// measuring each candidate with the solver, until one lands within ~15% of the target
+        /// (and, for the Moves challenge, within its move limit). Without choosePieces it uses
+        /// <paramref name="pieces"/> as given (null: the puzzle's own). The board itself isn't
+        /// changed. <paramref name="done"/> gets the pieces used (or null) and the layout (one
+        /// slot per puzzle tile, like a SCRAMBLE line), or null for the layout if nothing worked;
+        /// <paramref name="progress"/> gets 0..1 now and then.
+        /// </summary>
+        public System.Collections.IEnumerator GenerateScramble(int seed, int[] pieces, bool choosePieces,
+            Action<int[], int[]> done, Action<float> progress = null)
+        {
+            if (CurrentPuzzle == null) { done?.Invoke(pieces, null); yield break; }
+            StopAutoSolver();
+            var snapshot = TakeSolverSnapshot();
+            var kind = ScrambleChoice;
+            var cts = new CancellationTokenSource();
+            _generateCts = cts;
+            IsGeneratingScramble = true;
+            _searchRunning = true;
+            float shared = 0f;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            int[] usedPieces = pieces, slots = null;
+            var probes = new List<GameObject>();
+            try
+            {
+                // 1. The template's own scramble, solved.
+                var baseTask = Task.Run(() => GenerateBaseline(snapshot, kind, cts.Token), cts.Token);
+                while (!baseTask.IsCompleted)
+                {
+                    progress?.Invoke(0.05f);
+                    yield return null;
+                }
+                if (baseTask.IsFaulted)
+                    Debug.LogError($"[CogVR] Puzzle generation failed for '{snapshot.Puzzle?.Name}': {baseTask.Exception?.GetBaseException()}");
+                var baseline = baseTask.Status == TaskStatus.RanToCompletion ? baseTask.Result : null;
+
+                if (baseline != null && !cts.IsCancellationRequested)
+                {
+                    // 2. Pieces to try: a few random swaps, then the puzzle's own as a last resort.
+                    var rng = new System.Random(seed);
+                    var candidates = new List<int[]>();
+                    if (choosePieces)
+                    {
+                        for (int c = 0; c < PieceTries; c++)
+                        {
+                            var p = ChoosePieces(snapshot, rng);
+                            if (p != null) candidates.Add(p);
+                        }
+                        candidates.Add(null);
+                    }
+                    else candidates.Add(pieces);
+
+                    // 3. For each, the new solved layout and a scramble from it.
+                    for (int c = 0; c < candidates.Count && slots == null && !cts.IsCancellationRequested; c++)
+                    {
+                        bool last = c == candidates.Count - 1;
+                        if (!last && clock.ElapsedMilliseconds > PieceBudgetMs) { c = candidates.Count - 2; continue; }
+                        var cand = candidates[c];
+                        var tiles = cand != null ? MakeProbeTiles(snapshot, cand, probes) : snapshot.AllTiles;
+                        bool requireChange = choosePieces && !last;
+                        int candSeed = seed + c * 7717;
+                        int index = c;
+                        shared = 0f;
+                        var task = Task.Run(() => GenerateWithPieces(snapshot, tiles, baseline, kind, candSeed, requireChange,
+                                                                     cts.Token, pr => shared = pr), cts.Token);
+                        while (!task.IsCompleted)
+                        {
+                            progress?.Invoke(Mathf.Clamp01(0.1f + 0.9f * (index + shared) / candidates.Count));
+                            yield return null;
+                        }
+                        if (task.IsFaulted)
+                            Debug.LogError($"[CogVR] Puzzle generation failed for '{snapshot.Puzzle?.Name}': {task.Exception?.GetBaseException()}");
+                        else if (task.Status == TaskStatus.RanToCompletion && task.Result != null)
+                        {
+                            slots = task.Result;
+                            usedPieces = cand;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _searchRunning = false;
+                IsGeneratingScramble = false;
+                if (_generateCts == cts) _generateCts = null;
+                foreach (var go in probes) if (go != null) Destroy(go);
+                cts.Dispose();
+            }
+            progress?.Invoke(1f);
+            done?.Invoke(usedPieces, slots);
+        }
+
+        private const int PieceTries = 4;           // sets of piece swaps tried before keeping the originals
+        private const long PieceBudgetMs = 25000;   // then go straight to the originals
+        private const int PieceSolveMs = 8000;      // one solve with swapped pieces: longer means give up on them
+        private const int WalkSolveMs = 10000;      // one candidate scramble: longer means try another
+
+        private CancellationTokenSource _generateCts;
+
+        /// <summary>Stops a running GenerateScramble (its callback then gets no layout).</summary>
+        public void CancelGenerateScramble()
+        {
+            try { _generateCts?.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        private sealed class GenerateBaselineResult
+        {
+            public int Target;       // the template scramble's solution length (capped for Moves)
+            public int[] Start;      // the template scramble
+            public int[] Solved;     // where its solution ends
+        }
+
+        private List<(TileInstance tile, SlideDirection dir)> SolveLayout(SolverSnapshot snap, List<TileInstance> tiles, int[] layout,
+                                                                         ScrambleKind kind, CancellationToken ct)
+        {
+            int slotCount = snap.Puzzle.BoardSlots.Count;
+            var s2 = new SolverSnapshot
+            {
+                Puzzle = snap.Puzzle,
+                AllTiles = tiles,
+                SlotOccupants = new Dictionary<int, TileInstance>(),
+                TileSlots = (int[])layout.Clone(),
+                TuneReqs = CloneTuneRequirements(snap.TuneReqs),
+                ScrambleMode = kind,
+            };
+            for (int i = 0; i < layout.Length; i++)
+                if (layout[i] >= 0 && layout[i] < slotCount && tiles[i] != null) s2.SlotOccupants[layout[i]] = tiles[i];
+            return FindSlideSolution(s2, ct);
+        }
+
+        /// <summary>
+        /// SolveLayout with a time limit: null if it runs out (or <paramref name="ct"/> is cancelled).
+        /// The solver can search for a long time when there is no solution, e.g. with swapped pieces.
+        /// </summary>
+        private List<(TileInstance tile, SlideDirection dir)> SolveLayoutTimed(SolverSnapshot snap, List<TileInstance> tiles, int[] layout,
+                                                                              ScrambleKind kind, CancellationToken ct, int ms, out bool timedOut)
+        {
+            using (var limit = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                limit.CancelAfter(ms);
+                var result = SolveLayout(snap, tiles, layout, kind, limit.Token);
+                timedOut = limit.IsCancellationRequested && !ct.IsCancellationRequested;
+                return timedOut ? null : result;
+            }
+        }
+
+        /// <summary>Plays a solution on a copy of <paramref name="from"/>; null if it can't be replayed.</summary>
+        private static int[] ReplaySolution(PuzzleData puzzle, List<TileInstance> tiles, int[] from,
+                                            List<(TileInstance tile, SlideDirection dir)> solution)
+        {
+            var index = new Dictionary<TileInstance, int>();
+            for (int i = 0; i < tiles.Count; i++) if (tiles[i] != null) index[tiles[i]] = i;
+            var layout = (int[])from.Clone();
+            var occ = Occupancy(layout, puzzle.BoardSlots.Count);
+            foreach (var (tile, dir) in solution)
+                if (tile == null || !index.TryGetValue(tile, out int ti) || !PushInLayout(puzzle, tiles, layout, occ, ti, dir))
+                    return null;
+            return layout;
+        }
+
+        private GenerateBaselineResult GenerateBaseline(SolverSnapshot snap, ScrambleKind kind, CancellationToken ct)
+        {
+            var puzzle = snap.Puzzle;
+            var start = (int[])snap.TileSlots.Clone();
+            var solution = SolveLayout(snap, snap.AllTiles, start, kind, ct);
+            if (solution == null || solution.Count == 0 || ct.IsCancellationRequested) return null;
+            var solved = ReplaySolution(puzzle, snap.AllTiles, start, solution);
+            if (solved == null)
+            {
+                Debug.LogWarning($"[CogVR] Generate: couldn't replay the solution of '{puzzle.Name}'.");
+                return null;
+            }
+            var check = SolveLayout(snap, snap.AllTiles, solved, kind, ct);
+            if (check == null || check.Count != 0)
+            {
+                Debug.LogWarning($"[CogVR] Generate: the replayed solution of '{puzzle.Name}' doesn't solve it.");
+                return null;
+            }
+            int limit = kind == ScrambleKind.Moves ? MovesChallengeLimit : int.MaxValue;
+            return new GenerateBaselineResult { Target = Math.Min(solution.Count, limit), Start = start, Solved = solved };
+        }
+
+        /// <summary>
+        /// With <paramref name="tiles"/> (the board's, some maybe swapped for probes with other
+        /// pieces): the solved layout for them, then a scramble from it. Null if these pieces
+        /// can't be solved (or, with <paramref name="requireChange"/>, still solve exactly as the
+        /// original did), or no scramble near the target turned up.
+        /// </summary>
+        private int[] GenerateWithPieces(SolverSnapshot snap, List<TileInstance> tiles, GenerateBaselineResult baseline,
+                                         ScrambleKind kind, int seed, bool requireChange, CancellationToken ct, Action<float> progress)
+        {
+            var puzzle = snap.Puzzle;
+            int[] solved = baseline.Solved;
+            if (!ReferenceEquals(tiles, snap.AllTiles))
+            {
+                var solution = SolveLayoutTimed(snap, tiles, solved, kind, ct, PieceSolveMs, out bool timedOut);
+                if (solution == null || ct.IsCancellationRequested)
+                {
+                    Debug.Log(timedOut
+                        ? $"[CogVR] Generate: '{puzzle.Name}' with these pieces took too long to solve; giving up on them."
+                        : $"[CogVR] Generate: '{puzzle.Name}' with these pieces didn't solve; trying others.");
+                    return null;
+                }
+                if (solution.Count == 0 && requireChange)
+                {
+                    Debug.Log($"[CogVR] Generate: '{puzzle.Name}' still solves the same way with these pieces; trying others.");
+                    return null;
+                }
+                var moved = ReplaySolution(puzzle, tiles, solved, solution);
+                var check = moved != null ? SolveLayoutTimed(snap, tiles, moved, kind, ct, PieceSolveMs, out _) : null;
+                if (check == null || check.Count != 0) return null;
+                Debug.Log($"[CogVR] Generate: '{puzzle.Name}' with swapped pieces solves {solution.Count} moves from the original's solution.");
+                solved = moved;
+            }
+            progress?.Invoke(0.15f);
+            return WalkScramble(snap, tiles, solved, baseline, kind, seed, ct, p => progress?.Invoke(0.15f + 0.85f * p));
+        }
+
+        private int[] WalkScramble(SolverSnapshot snap, List<TileInstance> tiles, int[] solved, GenerateBaselineResult baseline,
+                                   ScrambleKind kind, int seed, CancellationToken ct, Action<float> progress)
+        {
+            var puzzle = snap.Puzzle;
+            int target = baseline.Target;
+            int limit = kind == ScrambleKind.Moves ? MovesChallengeLimit : int.MaxValue;
+            var rng = new System.Random(seed);
+            int tolerance = Math.Max(1, (int)Math.Round(target * 0.15f));
+            int steps = Math.Max(3, target * 2);
+            int[] best = null;
+            int bestError = int.MaxValue, bestLength = -1;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            const int MaxAttempts = 24;
+            const long MaxMs = 25000;
+            for (int attempt = 0; attempt < MaxAttempts && clock.ElapsedMilliseconds < MaxMs; attempt++)
+            {
+                if (ct.IsCancellationRequested) return null;
+                progress?.Invoke(Math.Max(attempt / (float)MaxAttempts, clock.ElapsedMilliseconds / (float)MaxMs));
+                var candidate = RandomWalkLayout(puzzle, tiles, solved, steps, rng);
+                if (candidate == null || SameLayout(candidate, baseline.Start) || SameLayout(candidate, solved)) { steps++; continue; }
+                var solution = SolveLayoutTimed(snap, tiles, candidate, kind, ct, WalkSolveMs, out _);
+                if (solution == null) continue;            // the solver gave up (or ran out of time): try another
+                int length = solution.Count;
+                if (length == 0) { steps += 2; continue; }  // walked back into a solved layout
+                if (length > limit) { steps = Math.Max(1, steps * 2 / 3); continue; }
+                int error = Math.Abs(length - target);
+                if (error < bestError) { bestError = error; best = candidate; bestLength = length; }
+                if (error <= tolerance) break;
+                steps = length < target ? steps + Math.Max(1, (target - length) * 2) : Math.Max(1, steps - Math.Max(1, length - target));
+            }
+            if (best != null)
+                Debug.Log($"[CogVR] Generated a {kind} scramble for '{puzzle.Name}': solver {bestLength} moves (template {target}), {clock.ElapsedMilliseconds} ms.");
+            return best;
+        }
+
+        // ---- piece swaps for generated puzzles
+
+        /// <summary>
+        /// Picks 2-4 tiles to take another tile's piece from the same puzzle: a pipe for another
+        /// shape of pipe (same colours), a gear for another gear, or a gear or pipe for a blank
+        /// and back (fewer or more of them). Locked tiles only swap with locked tiles, movable with
+        /// movable. Tiles the puzzle depends on keep their pieces: finish-condition targets and
+        /// named tiles, engines and steam sources, chimes and hammers, balloons, gears with 3D pegs,
+        /// and anything another tile refers to. Returns one entry per tile (-1 or the donor), or
+        /// null if nothing can swap.
+        /// </summary>
+        private static int[] ChoosePieces(SolverSnapshot snap, System.Random rng)
+        {
+            var puzzle = snap.Puzzle;
+            var tiles = snap.AllTiles;
+            int n = tiles.Count;
+            if (puzzle.Tiles.Count != n) return null;
+
+            var kept = new HashSet<int>();
+            var keptNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var fc in puzzle.FinishConditions)
+            {
+                if (fc.Tile >= 0) kept.Add(fc.Tile);
+                if (fc.Extra != null && fc.Extra.TryGetValue("name", out string nm) && !string.IsNullOrEmpty(nm)) keptNames.Add(nm);
+            }
+            if (snap.TuneReqs != null)
+                foreach (var r in snap.TuneReqs) if (r != null && r.ChimeTile >= 0) kept.Add(r.ChimeTile);
+            foreach (var t in tiles)
+            {
+                if (t == null) continue;
+                if (t.SteamPowerTile >= 0) kept.Add(t.SteamPowerTile);
+                if (t.BalloonSteamPowerTile >= 0) kept.Add(t.BalloonSteamPowerTile);
+                if (t.HammerChimeTile >= 0) kept.Add(t.HammerChimeTile);
+            }
+
+            string Category(int i)
+            {
+                var t = tiles[i];
+                if (t == null || snap.TileSlots[i] < 0 || kept.Contains(i)) return null;
+                if (t.Data == null || keptNames.Contains(t.Data.Name ?? string.Empty)) return null;
+                if (t.HasChime || t.HasHammer || t.HasBalloon || t.IsEngine || t.IsSteamSource || t.IsEmitFire || t.HasAnyPegs) return null;
+                if (t.HasGear && t.HasPipe) return null;
+                int colour = 0;
+                foreach (var g in t.Data.Gadgets)
+                {
+                    if (g?.Params == null) continue;
+                    foreach (var key in new[] { "STEAMPOWER", "CHIMETILE", "POWERSOURCE", "DYNAMICCHIME", "SOURCE", "ENGINESPEED" })
+                        if (g.Params.ContainsKey(key)) return null;
+                    if (g.Params.ContainsKey("COLOR")) colour = g.GetInt("COLOR", 0);
+                }
+                if (t.HasGear) return "gear";
+                if (t.HasPipe) return $"pipe:{colour}:{t.RequiredColor}";
+                return "blank";
+            }
+
+            string Signature(int i)
+            {
+                var sb = new StringBuilder();
+                foreach (var g in puzzle.Tiles[i].Gadgets)
+                {
+                    if (g == null) continue;
+                    sb.Append(g.Type).Append('/').Append(g.Layer).Append('/').Append(g.MeshId).Append('/').Append(g.LibMesh).Append('/')
+                      .Append(g.MaterialId).Append('/').Append(g.LibMaterial).Append('/').Append(g.Translate).Append('/').Append(g.Scale);
+                    foreach (var r in g.Rotations) sb.Append(r);
+                    if (g.Params != null)
+                        foreach (var kv in g.Params.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+                            sb.Append(kv.Key).Append('=').Append(kv.Value).Append(';');
+                    sb.Append('|');
+                }
+                return sb.ToString();
+            }
+
+            var cats = new string[n];
+            var sigs = new string[n];
+            var eligible = new List<int>();
+            for (int i = 0; i < n; i++)
+            {
+                cats[i] = Category(i);
+                if (cats[i] == null) continue;
+                sigs[i] = Signature(i);
+                eligible.Add(i);
+            }
+
+            bool Compatible(int r, int d)
+            {
+                if (r == d || tiles[r].IsMovable != tiles[d].IsMovable || sigs[r] == sigs[d]) return false;
+                string a = cats[r], b = cats[d];
+                if (a == b) return true;
+                return a == "blank" || b == "blank";    // add or remove a gear or a pipe
+            }
+
+            int want = rng.Next(2, 5);
+            var pieces = new int[n];
+            for (int i = 0; i < n; i++) pieces[i] = -1;
+            int count = 0;
+            var donors = new List<int>();
+            for (int attempt = 0; attempt < 60 && count < want && eligible.Count > 0; attempt++)
+            {
+                int r = eligible[rng.Next(eligible.Count)];
+                if (pieces[r] >= 0) continue;
+                donors.Clear();
+                foreach (int d in eligible) if (Compatible(r, d)) donors.Add(d);
+                if (donors.Count == 0) continue;
+                pieces[r] = donors[rng.Next(donors.Count)];
+                count++;
+            }
+            return count > 0 ? pieces : null;
+        }
+
+        /// <summary>
+        /// The board's tiles with the swapped ones replaced by hidden, inactive stand-ins built from
+        /// their new pieces, for the solver (it reads only what Initialize works out).
+        /// </summary>
+        private static List<TileInstance> MakeProbeTiles(SolverSnapshot snap, int[] pieces, List<GameObject> holders)
+        {
+            var tiles = new List<TileInstance>(snap.AllTiles);
+            for (int i = 0; i < pieces.Length && i < tiles.Count; i++)
+            {
+                int d = pieces[i];
+                if (d < 0 || d == i || d >= snap.Puzzle.Tiles.Count || tiles[i] == null) continue;
+                var src = snap.Puzzle.Tiles[d];
+                var data = new TileData
+                {
+                    Name = src.Name,
+                    Position = snap.Puzzle.Tiles[i].Position,
+                    Gadgets = CogsGeneratedPuzzles.CloneGadgets(src.Gadgets),
+                };
+                var go = new GameObject("CogVR_GeneratePieceProbe");
+                go.SetActive(false);
+                go.hideFlags = HideFlags.HideAndDontSave;
+                holders.Add(go);
+                var probe = go.AddComponent<TileInstance>();
+                probe.Initialize(data, snap.TileSlots[i], tiles[i].IsMovable);
+                tiles[i] = probe;
+            }
+            return tiles;
+        }
+
+        private static List<TuneRequirement> CloneTuneRequirements(List<TuneRequirement> src)
+        {
+            if (src == null) return null;
+            var list = new List<TuneRequirement>(src.Count);
+            foreach (var r in src)
+            {
+                if (r == null) { list.Add(null); continue; }
+                list.Add(new TuneRequirement
+                {
+                    ChimeTile = r.ChimeTile, WindowMs = r.WindowMs, ErrorMs = r.ErrorMs, Count = r.Count,
+                    FirstOffsetMs = r.FirstOffsetMs, DeltasMs = r.DeltasMs != null ? (float[])r.DeltasMs.Clone() : Array.Empty<float>(),
+                    IsDynamicChime = r.IsDynamicChime, TargetDynamicSlot = r.TargetDynamicSlot,
+                    PowerSourceSlot = r.PowerSourceSlot, PowerAngle = r.PowerAngle,
+                });
+            }
+            return list;
+        }
+
+        private static int[] Occupancy(int[] layout, int slotCount)
+        {
+            var occ = new int[slotCount];
+            for (int s = 0; s < slotCount; s++) occ[s] = -1;
+            for (int i = 0; i < layout.Length; i++)
+                if (layout[i] >= 0 && layout[i] < slotCount) occ[layout[i]] = i;
+            return occ;
+        }
+
+        private static bool SameLayout(int[] a, int[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// TryPushLine on a layout instead of the live board: tile <paramref name="ti"/> pushes the
+        /// line in front of it one slot along <paramref name="dir"/> into the first empty slot.
+        /// </summary>
+        private static bool PushInLayout(PuzzleData puzzle, List<TileInstance> tiles, int[] layout, int[] occ, int ti, SlideDirection dir, bool apply = true)
+        {
+            int startSlot = layout[ti];
+            int slotCount = puzzle.BoardSlots.Count;
+            if (startSlot < 0 || startSlot >= slotCount || tiles[ti] == null || !tiles[ti].IsMovable) return false;
+            var chain = new List<int>();
+            int cursor = startSlot;
+            while (cursor >= 0 && cursor < slotCount)
+            {
+                var slot = puzzle.BoardSlots[cursor];
+                if (!CanSlideInDirection(slot, dir)) return false;
+                int next = GetNeighbor(slot, dir);
+                if (next < 0 || next >= slotCount) return false;
+                if (next == startSlot || chain.Count >= slotCount) return false;
+                chain.Add(cursor);
+                if (occ[next] < 0)
+                {
+                    if (!apply) return true;
+                    for (int i = chain.Count - 1; i >= 0; i--)
+                    {
+                        int from = chain[i];
+                        int to = i == chain.Count - 1 ? next : chain[i + 1];
+                        int t = occ[from];
+                        occ[to] = t;
+                        occ[from] = -1;
+                        layout[t] = to;
+                    }
+                    return true;
+                }
+                int ahead = occ[next];
+                if (tiles[ahead] == null || !tiles[ahead].IsMovable) return false;
+                if (chain.Contains(next)) return false;
+                cursor = next;
+            }
+            return false;
+        }
+
+        private static readonly SlideDirection[] AllSlideDirections =
+            { SlideDirection.Left, SlideDirection.Right, SlideDirection.Up, SlideDirection.Down };
+
+        /// <summary><paramref name="steps"/> random legal pushes from <paramref name="from"/>, never straight back.</summary>
+        private static int[] RandomWalkLayout(PuzzleData puzzle, List<TileInstance> tiles, int[] from, int steps, System.Random rng)
+        {
+            var layout = (int[])from.Clone();
+            var occ = Occupancy(layout, puzzle.BoardSlots.Count);
+            var options = new List<(int tile, SlideDirection dir)>();
+            int lastTile = -1;
+            SlideDirection lastDir = SlideDirection.Left;
+            for (int step = 0; step < steps; step++)
+            {
+                options.Clear();
+                for (int i = 0; i < tiles.Count; i++)
+                {
+                    if (tiles[i] == null || !tiles[i].IsMovable || layout[i] < 0) continue;
+                    foreach (var d in AllSlideDirections)
+                    {
+                        if (i == lastTile && d == Opposite(lastDir)) continue;
+                        if (PushInLayout(puzzle, tiles, layout, occ, i, d, apply: false)) options.Add((i, d));
+                    }
+                }
+                if (options.Count == 0) break;
+                var (ti, dir) = options[rng.Next(options.Count)];
+                // The tile that ends up nearest the old gap leads the way back; remember the pushed one.
+                PushInLayout(puzzle, tiles, layout, occ, ti, dir);
+                lastTile = ti;
+                lastDir = dir;
+            }
+            return layout;
+        }
+
+        private static SlideDirection Opposite(SlideDirection d)
+        {
+            return d switch
+            {
+                SlideDirection.Left => SlideDirection.Right,
+                SlideDirection.Right => SlideDirection.Left,
+                SlideDirection.Up => SlideDirection.Down,
+                _ => SlideDirection.Up,
             };
         }
 

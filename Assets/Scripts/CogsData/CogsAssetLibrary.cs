@@ -743,7 +743,10 @@ namespace CogVR.CogsData
             if (!string.IsNullOrEmpty(levelInfoText))
             {
                 Levels = LevelInfoParser.Parse(levelInfoText);
-                Debug.Log($"[CogVR] Loaded {Levels.Count} levels from CogsData.");
+                int originals = Levels.Count;
+                CogsGeneratedPuzzles.AppendTo(Levels);
+                Debug.Log($"[CogVR] Loaded {originals} levels from CogsData" +
+                          (Levels.Count > originals ? $", plus {Levels.Count - originals} generated." : "."));
             }
             else
             {

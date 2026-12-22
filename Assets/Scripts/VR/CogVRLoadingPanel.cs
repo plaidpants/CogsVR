@@ -26,10 +26,17 @@ namespace CogVR.VR
         private bool _importing;   // a first-time import ran (the load then fills the rest)
         private bool _failed;
 
-        public static CogVRLoadingPanel Create()
+        private float _distance = Distance;
+
+        public static CogVRLoadingPanel Create() => Create(Distance);
+
+        /// <summary>A panel this far in front of the eyes (scaled so it looks the same size).</summary>
+        public static CogVRLoadingPanel Create(float distance)
         {
             var go = new GameObject("CogVR_LoadingPanel");
             var panel = go.AddComponent<CogVRLoadingPanel>();
+            panel._distance = Mathf.Max(0.3f, distance);
+            go.transform.localScale = Vector3.one * (panel._distance / Distance);
             panel.Build();
             panel.PlaceInFront(snap: true);
             return panel;
@@ -99,6 +106,19 @@ namespace CogVR.VR
         }
 
         /// <summary>Shows why loading stopped (e.g. no Cogs data found), in place of the bar.</summary>
+        /// <summary>Status with an explicit progress (0..1), e.g. while a new puzzle is made.</summary>
+        public void Report(string status, float progress)
+        {
+            if (_failed) return;
+            if (!string.IsNullOrEmpty(status)) _status.text = status;
+            if (progress > _progress) _progress = Mathf.Clamp01(progress);
+        }
+
+        public void SetTitle(string title)
+        {
+            if (_title != null && !string.IsNullOrEmpty(title)) _title.text = title;
+        }
+
         public void ShowError(string message)
         {
             _failed = true;
@@ -177,7 +197,7 @@ namespace CogVR.VR
             fwd.y = 0f;
             if (fwd.sqrMagnitude < 1e-4f) fwd = Vector3.forward;
             fwd.Normalize();
-            Vector3 targetPos = eye + fwd * Distance;
+            Vector3 targetPos = eye + fwd * _distance;
             var targetRot = Quaternion.LookRotation(fwd, Vector3.up);
             float k = snap ? 1f : 1f - Mathf.Exp(-FollowRate * Time.unscaledDeltaTime);
             transform.SetPositionAndRotation(Vector3.Lerp(transform.position, targetPos, k), Quaternion.Slerp(transform.rotation, targetRot, k));
