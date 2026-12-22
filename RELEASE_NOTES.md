@@ -2,13 +2,11 @@
 
 ## v0.3.0
 
-New puzzles generated from the ones you've solved, on-device ASTC texture compression for Quest,
-steampunk VR controllers, a Gold-tier multi-tile solver, and polished PC/Editor framing. As before,
-everything is built at runtime from your own copy of *Cogs*; nothing from the game ships in this
-repository or the APK.
+On-device ASTC texture compression for Quest, steampunk VR controllers, a Gold-tier multi-tile
+solver, and polished PC/Editor framing. As before, everything is built at runtime from your own
+copy of *Cogs*; nothing from the game ships in this repository or the APK.
 
 ### New features
-- **Generate Puzzle:** create fresh playable puzzles derived from levels you have already solved.
 - **Steampunk VR controllers & haptics:** Quest controller models styled in brass/wood from your
   *Cogs* textures, a brass pointer ray, and haptic feedback on button hovers and presses.
 - **Original fonts & stage polish:** uses *Cogs*' own TrueType fonts on the menu plates, curves the
